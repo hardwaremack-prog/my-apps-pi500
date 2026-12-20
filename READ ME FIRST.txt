@@ -344,6 +344,14 @@ KEEPER CARS (used-car buyer's guide)
   part prices, maintenance, a test-drive checklist, compare, and a
   listing price checker. It's a web page, so just click its tile.
 
+NEON RUNNER (cyber driving game, by Sam)
+  Drive from inside the car down a glowing cyber highway. Dodge glitch
+  crates, broken barriers and drone wrecks (three hits and you're done),
+  watch out for void holes and glitch slicks, and grab gold fuel cells.
+  Steer the way the arrow points at each intersection, and reach the gas
+  station 2,500 m away before the tank runs dry. Arrow keys or A/D to
+  steer, Up to boost, Down to brake, P pauses. Works offline.
+
 SIM FISH (ocean game)
   Eat fish smaller than you and dodge the bigger ones (red eyes) and
   sharks (watch for the ! warning). Eat fast to build a combo up to x10,
