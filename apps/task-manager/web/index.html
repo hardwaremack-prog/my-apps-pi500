@@ -73,6 +73,7 @@ input[type=text],input[type=password],select{background:var(--panel2);border:1px
 .switch input:checked+.trk{background:var(--green)}
 .switch input:checked+.trk::after{left:23px}
 .switch input:focus-visible+.trk{outline:2px solid var(--accent);outline-offset:2px}
+.switch input:disabled+.trk{opacity:.5;cursor:not-allowed}
 .seg{display:flex;flex-wrap:wrap;gap:6px}
 .seg label{background:var(--panel2);border:1px solid var(--grid);border-radius:8px;padding:8px 12px;cursor:pointer}
 .seg input{accent-color:var(--accent);margin-right:6px}
@@ -113,6 +114,7 @@ dialog::backdrop{background:#000a}
   <button data-tab="network">Network</button>
   <button data-tab="hotspot">Hotspot</button>
   <button data-tab="tools">Tools</button>
+  <button data-tab="sites">Web servers</button>
 </nav>
 <main>
 <!-- OVERVIEW -->
@@ -176,6 +178,10 @@ dialog::backdrop{background:#000a}
         <div><img class="qr" id="qr" alt="QR code to join the hotspot" src="/api/qr.svg"><div class="muted small" style="text-align:center">Scan with a phone camera to join</div></div>
       </div>
       <div class="muted small" style="margin-top:8px" id="apNote"></div>
+      <div class="needs-auth" style="margin-top:12px">
+        <label>Hotspot Wi-Fi adapter<br><select id="adSel" style="width:100%"></select></label>
+      </div>
+      <div class="warn small" id="adNote" style="margin-top:4px"></div>
       <div class="row needs-auth" style="margin-top:12px;justify-content:space-between">
         <label class="switch"><input type="checkbox" id="ledSw"><span class="trk"></span>Flash the green light while on</label>
         <button class="btn sm" id="ledTest">Test</button>
@@ -212,6 +218,16 @@ dialog::backdrop{background:#000a}
 </section>
 
 <!-- TOOLS -->
+<section class="tab" id="t-sites">
+  <div class="lockmsg when-locked">🔒 Log in to see the web servers on this Pi and turn them off.</div>
+  <div class="needs-auth">
+    <div class="row" style="margin-bottom:10px;justify-content:space-between"><b id="siteCount">Looking…</b>
+      <label class="switch"><input type="checkbox" id="siteKeep"><span class="trk"></span>Keep off after a restart</label></div>
+    <div class="tablewrap"><table id="siteT"><thead><tr><th>Web server</th><th class="num">Port</th><th class="hide-sm">Who can open it</th>
+      <th class="hide-sm">Program</th><th class="num hide-sm">Memory</th><th></th></tr></thead><tbody></tbody></table></div>
+  </div>
+</section>
+
 <section class="tab" id="t-tools">
   <div class="lockmsg when-locked" style="margin-bottom:12px">🔒 The tools change the Pi, so they need the control password. <button class="btn sm acc" id="loginBtn2">Log in</button></div>
   <div class="grid g3 needs-auth">
@@ -237,6 +253,11 @@ dialog::backdrop{background:#000a}
       </div>
       <div class="muted">Overclock (applies after a reboot)</div>
       <div class="row" id="ocBtns" style="margin:4px 0 6px"></div>
+      <div class="row" id="ocExtra" style="margin:0 0 6px;display:none">
+        <span>Extra voltage (optional)</span>
+        <label class="switch"><input type="checkbox" data-ocx="2"><span class="trk"></span>Stage 2</label>
+        <label class="switch"><input type="checkbox" data-ocx="3"><span class="trk"></span>Stage 3</label>
+      </div>
       <div class="small">Current: <span id="ocNow"></span></div>
     </div>
     <div class="card">
@@ -293,6 +314,16 @@ dialog::backdrop{background:#000a}
       <div class="lockmsg when-locked">🔒 Log in to update the Pi.</div>
       <p class="muted" id="updLine">System, firmware, The Shelf, Tailscale and this app, in one go.</p>
       <div class="log needs-auth" id="updLog" style="display:none;max-height:260px;white-space:pre-wrap"></div>
+    </div>
+    <div class="card" id="nvmeCard" style="display:none">
+      <h3>💾 NVMe SSD speed</h3>
+      <div class="small" id="nvmeLight"></div>
+      <div class="row" style="justify-content:space-between;margin-top:10px">
+        <label class="switch"><input type="checkbox" id="nvmeSw"><span class="trk"></span>Full speed (Gen 3)</label>
+        <button class="btn sm" id="nvmeTest">⏱ Speed test</button>
+      </div>
+      <p class="muted" id="nvmeInfo" style="margin-bottom:0"></p>
+      <div class="small" id="nvmeResult" style="margin-top:6px"></div>
     </div>
     <div class="card" style="grid-column:1/-1;min-width:0">
       <h3>Activity log</h3>
@@ -416,7 +447,7 @@ function renderOverview() {
 function renderNetwork() {
   $("#nics").innerHTML = (S.nics || []).map(n => {
     let extra = n.up ? "Connected" : "Not connected";
-    if (n.name.startsWith("wl")) extra = S.ap_on ? `Hosting ${esc(INFO.ssid)} · ${S.people} connected` : S.ssid ? `Joined “${esc(S.ssid)}”` + (S.signal != null ? ` · ${S.signal} dBm` : "") : "Not connected";
+    if (n.name.startsWith("wl")) { const j = (S.joined || {})[n.name]; extra = S.ap_live === n.name ? `Hosting ${esc(INFO.ssid)} · ${S.people} connected` : j ? `Joined “${esc(j.ssid)}”` + (j.signal != null ? ` · ${j.signal} dBm` : "") : "Not connected"; }
     return `<div class="card"><h3>${esc(n.name)} · ${esc(n.kind)}</h3>
       <div>${dot(n.up ? C.green : C.red, "LINK")}${dot(n.rx > 200 ? C.green : null, "RX")}${dot(n.tx > 200 ? C.amber : null, "TX")}</div>
       <div class="kv" style="margin-top:6px"><span>IP</span><span>${esc(n.ip || "no address")}</span><span>Now</span><span>↓ ${esc(n.rx_rate)} ↑ ${esc(n.tx_rate)}</span>
@@ -438,9 +469,35 @@ function renderHotspot() {
     $("#dataNote").textContent = S.ap_keep_data ? "Phones use the hotspot only to reach the Pi and The Shelf, and their mobile data for the internet."
       : "Devices on the hotspot use the Pi's own internet. Only useful when the Pi is online (for example by Ethernet).";
   }
+  renderAdapter();
   if (S.ap_ssid && S.ap_ssid !== INFO.ssid) refreshInfo();
   $("#peopleCount").textContent = S.ap_on ? S.people + " now" : "hotspot off";
 }
+let adBusy = false;
+function renderAdapter(force) {
+  const ads = S.adapters || [], sel = $("#adSel");
+  if (!adBusy && (force || document.activeElement !== sel)) {
+    const h = ads.map(a => `<option value="${esc(a.mac)}"${a.ap ? "" : " disabled"}>${esc(a.label)}${a.ap ? "" : " - no hotspot"}</option>`).join("") || "<option>No Wi-Fi adapter found</option>";
+    if (sel.dataset.h !== h) { sel.innerHTML = h; sel.dataset.h = h; }
+    if (ads.length) sel.value = S.ap_adapter;
+  }
+  const pick = ads.find(a => a.mac === S.ap_adapter), t = [];
+  if (S.ap_missing) t.push("The adapter you picked isn't plugged in, so the built-in Wi-Fi is used.");
+  else if (S.ap_live && pick && pick.dev !== S.ap_live) t.push(`The hotspot wouldn't start on the adapter you picked, so it's on ${S.ap_live}.`);
+  if (S.ap_clash) t.push(`${S.ap_clash} is on a network with the same address range as the hotspot, so devices may have trouble reaching the Pi.`);
+  $("#adNote").textContent = t.length ? "⚠ " + t.join(" ") : "";
+}
+$("#adSel").onchange = async () => {
+  const sel = $("#adSel"), a = (S.adapters || []).find(x => x.mac === sel.value);
+  sel.blur();
+  if (!a) return;
+  if (S.ap_on && a.dev !== S.ap_live) {
+    const j = (S.joined || {})[a.dev];
+    if (!confirm(`Move the hotspot to ${a.label}?\n\nIt restarts, so everyone on it (including you, if you're on this page over the hotspot) drops off for a few seconds.` + (j ? `\n\nThis disconnects that adapter from “${j.ssid}”.` : ""))) { renderAdapter(true); return; }
+  }
+  adBusy = true;
+  try { await act("ap-adapter", {mac:a.mac}, "Hotspot adapter → " + a.label); } finally { setTimeout(() => adBusy = false, 3000); }
+};
 let updWatching = false;
 async function watchUpdate(force) {
   if (updWatching && !force) return;
@@ -478,6 +535,9 @@ function renderTools() {
     $$('input[name=gov]').forEach(r => r.checked = r.value === g);
   }
   $("#ocNow").textContent = S.oc || "—";
+  $$("#ocExtra [data-ocx]").forEach(b => { if (Date.now() - (b._t || 0) > 6000) b.checked = (S.oc_extra || []).includes(+b.dataset.ocx); });
+  $$("#ocBtns [data-oc]").forEach(b => { const on = b.dataset.oc === S.oc_prof;   // ◉ = the chosen preset
+    b.classList.toggle("acc", on); b.textContent = (on ? "◉ " : "○ ") + b.dataset.label; });
   const st = S.stability || {};
   $("#stSetting").textContent = "Testing: " + (S.oc || "").replace(" (overclocked)", "");
   const temps = st.temps || [];
@@ -496,6 +556,7 @@ function renderTools() {
   $("#stVerdict").className = "verdict " + ({ok:"ok", warn:"warn", bad:"bad", dim:"dimc"}[st.level] || "");
   $("#stStart").disabled = !!st.running; $("#stStop").disabled = !st.running;
   renderVpn();
+  renderNvme();
   $("#actlog").innerHTML = (S.log || []).slice().reverse().map(l => `<div class="${l.ok === true ? "ok" : l.ok === false ? "bad" : ""}"><span class="t">${esc(l.t)}</span>${esc(l.text)}</div>`).join("") || '<div class="muted">Nothing yet.</div>';
 }
 let vpnBusyUntil = 0, vpnQrUrl = "";
@@ -513,6 +574,36 @@ function renderVpn() {
   $("#vpnLogin").style.display = showLogin ? "block" : "none";
   if (showLogin && vpnQrUrl !== v.auth_url) { vpnQrUrl = v.auth_url; $("#vpnQr").src = "/api/vpn-qr.svg?u=" + encodeURIComponent(v.auth_url); $("#vpnLink").href = v.auth_url; }
 }
+let nvmeBusyUntil = 0, nvmeTesting = false;
+function renderNvme() {   // NVMe SSD at full speed (PCIe Gen 3); only on Pi 5-class boards
+  const n = S.nvme;
+  $("#nvmeCard").style.display = n ? "" : "none";
+  if (!n) return;
+  $("#nvmeLight").innerHTML = dot({g:C.green, a:C.amber, r:C.red}[n.color], n.light) + (n.model ? ` <span class="muted">· ${esc(n.model)}</span>` : "");
+  if (Date.now() > nvmeBusyUntil && document.activeElement !== $("#nvmeSw")) $("#nvmeSw").checked = !!n.on;
+  $("#nvmeSw").disabled = !n.usable;
+  $("#nvmeTest").disabled = !n.present || nvmeTesting;
+  $("#nvmeInfo").textContent = n.info || "";
+  const r = n.result;
+  $("#nvmeResult").innerHTML = r ? `Last test: <span class="${r.level}">${esc(r.text)}</span> <span class="muted">${esc(r.when)}</span>` : "";
+}
+$("#nvmeSw").onchange = e => {
+  const on = e.target.checked, intro = "Run the NVMe SSD at full speed (PCIe Gen 3)?\n\nThat roughly doubles how fast it can read and write. Raspberry Pi doesn't certify Gen 3 (some boards and SSDs aren't reliable at it), so ";
+  const ask = S.nvme && S.nvme.can_test === false
+    ? intro + "after the reboot, use the Pi for a while. If it freezes or won't start, put the SSD in another computer and delete the lines between the 'rpi500-taskmgr nvme full speed' markers at the end of config.txt.\n\nA backup of config.txt is kept. Save it?"
+    : intro + "the Pi tests it first:\n\n• It restarts now, once, at full speed. This page comes back in about a minute.\n• About 30 seconds after it's back, it checks the SSD and keeps full speed only if there were no errors.\n• If the Pi freezes or doesn't come back, unplug it and plug it back in. It starts at normal speed with nothing changed.\n\nRestart now and test it?";
+  if (on && !confirm(ask)) { e.target.checked = false; return; }
+  if (!on && !confirm("Put the NVMe SSD back to normal speed (PCIe Gen 2)?\n\nIt takes effect after a reboot. A backup of config.txt is kept.")) { e.target.checked = true; return; }
+  nvmeBusyUntil = Date.now() + 15000;
+  act(on ? "nvme-on" : "nvme-off", {}, "NVMe full speed: " + (on ? "on" : "off")).then(j => {
+    nvmeBusyUntil = 0;
+    if (j && j.rc === 0 && /reboot/i.test(j.out || "") && confirm("Saved. Reboot now to apply it?")) act("reboot", {}, "Reboot");
+  });
+};
+$("#nvmeTest").onclick = async () => {
+  nvmeTesting = true; renderNvme();
+  try { await act("nvme-test", {}, "SSD speed test"); } finally { nvmeTesting = false; renderNvme(); }
+};
 function fmtDur(s) { s = Math.max(0, s | 0); const m = Math.floor(s / 60); return m ? `${m}m ${String(s % 60).padStart(2, "0")}s` : `${s}s`; }
 
 // ---------- processes
@@ -582,7 +673,7 @@ document.addEventListener("click", e => {
 });
 $("#apBtn").onclick = () => {
   if (S.ap_on) { if (confirm("Stop the hotspot? Anyone using this page over the hotspot will lose the connection.")) act("ap-down", {}, "Stop hotspot"); }
-  else if (confirm(`Start the ${INFO.ssid} hotspot?` + (S.ssid ? `\n\nThis disconnects Wi-Fi from “${S.ssid}”. If you're on this page over that Wi-Fi, join ${INFO.ssid} and open http://${INFO.ap_ip}:${INFO.port}` : ""))) act("ap-up", {}, "Start hotspot");
+  else if (confirm(`Start the ${INFO.ssid} hotspot?` + ((S.joined || {})[S.ap_dev] ? `\n\nThis disconnects Wi-Fi from “${S.joined[S.ap_dev].ssid}”. If you're on this page over that Wi-Fi, join ${INFO.ssid} and open http://${INFO.ap_ip}:${INFO.port}` : ""))) act("ap-up", {}, "Start hotspot");
 };
 let infoBusy = false;
 async function refreshInfo() {
@@ -681,11 +772,39 @@ $("#loginForm").onsubmit = async e => {   // Enter in the password box and the L
   $("#loginGo").disabled = false;
 };
 
+// ---------- web servers
+let SITES = {on:[], off:[]}, sitesBusy = false;
+async function loadSites() {
+  if (!AUTH || sitesBusy) return;
+  sitesBusy = true;
+  try {
+    SITES = await api("/api/sites");
+    const mb = b => b > 1073741824 ? (b / 1073741824).toFixed(1) + " GB" : Math.round(b / 1048576) + " MB";
+    $("#siteCount").textContent = SITES.error ? "Couldn't look: " + SITES.error : `${SITES.on.length} running` + (SITES.off.length ? ` · ${SITES.off.length} turned off` : "");
+    $("#siteT tbody").innerHTML = SITES.on.map((s, i) => `<tr><td>${s.local ? esc(s.name) : `<a style="color:var(--accent)" target="_blank" rel="noopener noreferrer" href="http${s.tls ? "s" : ""}://${esc(location.hostname)}:${+s.port}/">${esc(s.name)}</a>`}</td>
+      <td class="num">${+s.port}</td><td class="hide-sm">${s.local ? "Only this Pi" : "Your network"}</td><td class="hide-sm">${esc(s.program)}</td><td class="num hide-sm">${s.mem ? mb(s.mem) : "—"}</td>
+      <td class="num">${s.self ? '<span class="muted">this page</span>' : s.locked ? '<span class="muted">system</span>' : `<button class="btn sm danger" data-site="${i}">Turn off</button>`}</td></tr>`).join("")
+      + SITES.off.map((s, i) => `<tr style="opacity:.65"><td>${esc(s.name)}</td><td class="num">${+s.port}</td><td class="hide-sm">off</td><td class="hide-sm">${esc(s.program)}</td><td class="num hide-sm">—</td>
+      <td class="num"><button class="btn sm" data-siteon="${i}">Turn on</button></td></tr>`).join("") || `<tr><td colspan="6" class="muted">No web servers are running.</td></tr>`;
+  } catch (e) {}
+  sitesBusy = false;
+}
+$("#siteT").addEventListener("click", e => {
+  const a = e.target.closest("[data-site]"), b = e.target.closest("[data-siteon]");
+  if (a) {
+    const s = SITES.on[+a.dataset.site], keep = $("#siteKeep").checked, svc = s.kind === "system" || s.kind === "user";
+    const more = svc ? (keep ? "It won't start with the Pi any more, until you turn it on again here." : s.boot === "yes" ? "It comes back when the Pi restarts." : "You can turn it on again here.")
+      : s.kind === "container" ? "You can turn it on again here." : `This closes the program “${s.program}”. To use it again, open it on the Pi the way you did before.`;
+    if (confirm(`Turn off “${s.name}” (port ${s.port})?\n\n${more}`)) act("site-off", {port:s.port, keep}, "Turn off " + s.name).then(loadSites);
+  }
+  if (b) { const s = SITES.off[+b.dataset.siteon]; act("site-on", {id:s.id}, "Turn on " + s.name).then(loadSites); }
+});
+
 // ---------- tabs + polling
 function showTab(t) {
   TAB = t; $$("nav button").forEach(b => b.classList.toggle("sel", b.dataset.tab === t));
   $$(".tab").forEach(s => s.classList.toggle("sel", s.id === "t-" + t));
-  if (t === "procs") loadProcs(); if (t === "hotspot") loadVisitors();
+  if (t === "sites") loadSites(); if (t === "procs") loadProcs(); if (t === "hotspot") loadVisitors();
   try { localStorage.setItem("rz-tab", t); } catch (e) {}
 }
 $$("nav button").forEach(b => b.onclick = () => showTab(b.dataset.tab));
@@ -700,11 +819,19 @@ async function poll() {
   try { INFO = await api("/api/info"); setAuth(INFO.authed); } catch (e) {}
   $("#huser").textContent = "👤 " + (INFO.user || "?");
   document.title = INFO.app || document.title;
-  $("#ocBtns").innerHTML = (INFO.oc_presets || []).map(([p, t, f]) => `<button class="btn" data-oc="${p}" data-full="${esc(f)}">${esc(t)}</button>`).join("");
+  $("#ocBtns").innerHTML = (INFO.oc_presets || []).map(([p, t, f]) => `<button class="btn" data-oc="${p}" data-full="${esc(f)}" data-label="${esc(t)}">○ ${esc(t)}</button>`).join("");
+  if (INFO.pi5) $("#ocExtra").style.display = "";
+  $$("#ocExtra [data-ocx]").forEach(b => b.addEventListener("change", async () => {
+    const st = +b.dataset.ocx, on = b.checked; b._t = Date.now();
+    if (on && !confirm(`Give the chip a little more voltage at Stage ${st}? Try this if Stage ${st} freezes or fails the Stability test. The Pi runs warmer, so it needs good cooling and the proper power supply.`)) { b.checked = false; return; }
+    const j = await act("oc-extra", {stage:st, on}, `Extra voltage at Stage ${st}: ${on ? "ON" : "OFF"}`);
+    if (!j || j.rc !== 0) b.checked = !on;
+    else if (S.oc_prof === {2:"2800", 3:"3000"}[st] && confirm("Saved. Reboot now to apply it?")) act("reboot", {}, "Reboot");
+  }));
   let t = "overview"; try { t = localStorage.getItem("rz-tab") || t; } catch (e) {}
   showTab(t); poll();
   setInterval(poll, 2000);
-  setInterval(() => { if (TAB === "procs") loadProcs(); if (TAB === "hotspot") loadVisitors(); }, 3500);
+  setInterval(() => { if (TAB === "sites") loadSites(); if (TAB === "procs") loadProcs(); if (TAB === "hotspot") loadVisitors(); }, 3500);
 })();
 </script>
 </body>

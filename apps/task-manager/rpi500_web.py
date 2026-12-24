@@ -73,10 +73,12 @@ def _is_pi5():
         return False
 
 
-OC_PRESETS = ([("stock", "Stock", "stock 2.4 GHz"), ("2600", "2.6", "2.6 GHz"), ("2800", "2.8", "2.8 GHz"),
-               ("3000", "3.0", "3.0 GHz")]
+OC_PRESETS = ([("stock", "Stock", "stock 2.4 GHz"), ("2600", "Stage 1 · 2.6", "Stage 1 (2.6 GHz)"),
+               ("2800", "Stage 2 · 2.8", "Stage 2 (2.8 GHz)"), ("3000", "Stage 3 · 3.0", "Stage 3 (3.0 GHz)")]
               if _is_pi5() else
-              [("stock", "Stock", "stock speed"), ("2000", "2.0 GHz", "2.0 GHz"), ("2147", "2.15", "2.15 GHz")])
+              [("stock", "Stock", "stock speed"), ("1900", "Stage 1 · 1.9", "Stage 1 (1.9 GHz)"),
+               ("2000", "Stage 2 · 2.0", "Stage 2 (2.0 GHz)"), ("2147", "Stage 3 · 2.15", "Stage 3 (2.15 GHz)")])
+OC_STAGE = {p: i for i, (p, _, _) in enumerate(OC_PRESETS)}
 SESSION_HOURS = 12
 
 
@@ -149,10 +151,23 @@ def read_oc():
     m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
     if m:
         f = re.search(r"arm_freq=(\d+)", m.group(1))
-        return f"{f.group(1)} MHz (overclocked)" if f else "Overclocked"
+        if not f:
+            return "Overclocked"
+        st = OC_STAGE.get(f.group(1))
+        return (f"Stage {st}, " if st else "") + f"{f.group(1)} MHz (overclocked)"
     if re.search(r"^\s*arm_freq\s*=", txt, re.M):
         return "Custom (set by hand in config.txt)"
     return "Stock"
+
+
+def read_oc_prof():
+    """The overclock preset config.txt is set to ("stock", "2600", ...), or None for a custom speed."""
+    txt = read_file(CFG_PATH)
+    m = re.search(re.escape(OC_BEGIN) + r"(.*?)" + re.escape(OC_END), txt, re.S)
+    if m:
+        f = re.search(r"arm_freq=(\d+)", m.group(1))
+        return f.group(1) if f and f.group(1) in OC_STAGE else None
+    return None if re.search(r"^\s*arm_freq\s*=", txt, re.M) else "stock"
 
 
 def listening_ports():
@@ -160,6 +175,98 @@ def listening_ports():
         return {c.laddr.port for c in psutil.net_connections("inet") if c.status == psutil.CONN_LISTEN}
     except Exception:
         return set()
+
+
+# ---------------------------------------------------------------- NVMe SSD at full speed (PCIe Gen 3)
+# Same logic as the desktop app's NVMe box. "rpi500-helper nvme on" tests Gen 3 for one restart (tryboot)
+# and keeps it only if the SSD works without errors.
+IS_PI5 = _is_pi5()
+SYSFS = "/sys"
+TRYBOOT_FLAG = "/proc/device-tree/chosen/bootloader/tryboot"   # 1 while the Pi runs that one-time test boot
+
+
+def conf_get(key):
+    found = re.findall(rf"^{re.escape(key)}=(.*)$", read_file(CONF), re.M)
+    return found[-1].strip() if found else ""
+
+
+def pcie_gen(path):
+    """PCIe generation from a link-speed file ('8.0 GT/s PCIe' -> 3), 0 when unknown."""
+    m = re.match(r"\s*([\d.]+)\s*GT/s", read_file(path))
+    return {2.5: 1, 5.0: 2, 8.0: 3, 16.0: 4, 32.0: 5}.get(float(m.group(1)), 0) if m else 0
+
+
+def tryboot_running():
+    try:
+        with open(TRYBOOT_FLAG, "rb") as f:
+            return int.from_bytes(f.read(4), "big") == 1
+    except (OSError, ValueError):
+        return False
+
+
+def nvme_can_test():
+    """Mirrors the helper's tryboot_ok: the bootloader can do a one-time test boot, and tryboot.txt is ours to use."""
+    d = os.path.dirname(CFG_PATH)
+    if not os.path.exists(TRYBOOT_FLAG) or re.search(r"^\s*tryboot_a_b=1", read_file(f"{d}/autoboot.txt"), re.M):
+        return False
+    return (not os.path.exists(f"{d}/tryboot.txt")
+            or OC_BEGIN.replace("overclock", "nvme full speed") in read_file(f"{d}/tryboot.txt").splitlines())
+
+
+def nvme_card():
+    """Everything the NVMe card on the Tools tab shows, or None on boards with no PCIe slot (Pi 4 / 400)."""
+    if not IS_PI5:
+        return None
+    gen = top = 0
+    model = ""
+    for c in sorted(glob.glob(f"{SYSFS}/class/nvme/nvme*")):
+        gen = pcie_gen(f"{c}/device/current_link_speed")
+        if gen:
+            top, model = pcie_gen(f"{c}/device/max_link_speed"), " ".join(read_file(f"{c}/model").split())
+            break
+    found = re.findall(r"^[ \t]*dtparam[ \t]*=.*pciex1_gen=(\d)", read_file(CFG_PATH), re.M)
+    cfg = int(found[-1]) if found else 2
+    trial, testing = conf_get("NVME_TRIAL"), tryboot_running()
+    sp = {g: conf_get(f"NVME_SPEED_G{g}") for g in (2, 3) if conf_get(f"NVME_SPEED_G{g}").isdigit()}
+    speed = f" · {sp[gen]} MB/s" if gen in sp else ""
+    if not gen:
+        v = ("", "No NVMe SSD found", "Fit an NVMe SSD in the M.2 slot (or on an M.2 HAT) to use this.", False, False)
+    elif trial and testing:
+        v = ("a", f"PCIe Gen {gen} · testing full speed…", "The Pi is testing full speed. Keep it on for about a "
+             "minute: full speed is kept only if the SSD works with no errors.", True, False)
+    elif trial:
+        v = ("a", "Restarting to test full speed…", "The Pi restarts once at full speed to test it.", True, False)
+    elif top and top < 3:
+        v = ("", f"PCIe Gen {gen} · as fast as this SSD goes", f"This SSD tops out at PCIe Gen {top}, so full speed "
+             "can't make it any faster.", cfg >= 3, cfg >= 3)
+    elif cfg >= 3 and gen >= 3:
+        v = ("g", f"PCIe Gen {gen} · full speed{speed}", "About twice as fast as normal." + (
+             f" Read speed at normal speed was {sp[2]} MB/s." if 2 in sp and 3 in sp else ""), True, True)
+    elif cfg >= 3:
+        v = ("a", f"PCIe Gen {gen} · restart to apply", "Full speed is set. Restart the Pi to switch the SSD to "
+             "PCIe Gen 3.", True, True)
+    elif gen >= 3:
+        v = ("a", f"PCIe Gen {gen} · normal after a restart", "Full speed is off. The SSD goes back to normal speed "
+             "(PCIe Gen 2) after a restart.", False, True)
+    else:
+        v = ("", f"PCIe Gen {gen} · normal speed{speed}", "Full speed (PCIe Gen 3) is about twice as fast. Raspberry "
+             "Pi doesn't certify it, so switching it on restarts the Pi once to test it, and keeps it only if the SSD "
+             "works with no errors.", False, True)
+    card = dict(zip(("color", "light", "info", "on", "usable"), v), model=model, present=bool(gen),
+                can_test=nvme_can_test())
+    r = conf_get("NVME_RESULT").split()
+    if len(r) >= 2 and r[1].isdigit() and time.time() - int(r[1]) < 7 * 86400:
+        val = r[2] if len(r) > 2 else "0"
+        words = {"kept": ("ok", "Full speed passed its test and is on." + (f" Read speed {val} MB/s." if val != "0" else "")),
+                 "failed": ("bad", "Full speed didn't work: the Pi didn't start properly at Gen 3. Nothing was changed."),
+                 "unfinished": ("warn", "The full-speed test didn't finish (the Pi restarted or froze). Nothing was changed."),
+                 "errors": ("bad", f"Full speed wasn't reliable: {val} link error(s) at Gen 3. Nothing was changed."),
+                 "lost": ("bad", "Full speed didn't work: the SSD wasn't found at Gen 3. Nothing was changed."),
+                 "nogain": ("warn", f"Full speed made no difference: the SSD stayed at Gen {val}. Nothing was changed.")}
+        if r[0] in words:
+            card["result"] = {"level": words[r[0]][0], "text": words[r[0]][1],
+                              "when": time.strftime("%b %d, %I:%M %p", time.localtime(int(r[1])))}
+    return card
 
 
 def load_ap_settings():
@@ -237,6 +344,59 @@ def signal_words(dbm):
 
 def strip_ansi(s):
     return re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x01\x02]", "", s)
+
+
+_wifi_info = {}
+
+
+def wifi_adapters():
+    """Every Wi-Fi adapter in the Pi, built-in first: dev, mac, usb, ap (can run a hotspot), label.
+    mac is the adapter's own hardware address, so a choice sticks even if wlan0 and wlan1 swap places."""
+    out = []
+    for path in sorted(glob.glob("/sys/class/net/*/phy80211")):
+        base = os.path.dirname(path)
+        dev = os.path.basename(base)
+        mac = read_file(path + "/macaddress").strip().lower()
+        if (dev, mac) not in _wifi_info:
+            usb = re.search(r"/usb\d", os.path.realpath(base + "/device")) is not None
+            _, info = run(["iw", "phy", read_file(path + "/name").strip(), "info"], 3)
+            can_ap = "Supported interface modes" not in info or re.search(r"^\s*\* AP$", info, re.M) is not None
+            maker = ""
+            if usb:
+                _, props = run(["udevadm", "info", "-q", "property", "-p", base], 3)
+                m = re.search(r"^ID_VENDOR_FROM_DATABASE=(.+)$", props, re.M)
+                maker = " ".join(m.group(1).split()[:2])[:18] if m else ""
+            label = f"USB{' ' + maker if maker else ' adapter'} ({dev})" if usb else f"Built-in ({dev})"
+            _wifi_info[dev, mac] = dict(dev=dev, mac=mac, usb=usb, ap=can_ap, label=label)
+        out.append(_wifi_info[dev, mac])
+    return sorted(out, key=lambda a: (a["usb"], a["dev"]))
+
+
+def wifi_state(active):
+    """What each adapter is doing. active: the output of nmcli -t -f NAME,DEVICE con show --active."""
+    ads = wifi_adapters()
+    want = (re.findall(r"^AP_ADAPTER=(.*)$", read_file(CONF), re.M) or [""])[-1].strip()
+    pick = next((a for a in ads if a["mac"] == want), None)
+    live = next((ln.split(":", 1)[1] for ln in active.splitlines() if ln.startswith(AP_CON + ":")), "")
+    joined = {}
+    for a in ads:
+        if a["dev"] == live:
+            continue
+        _, out = run(["iw", "dev", a["dev"], "link"], 3)
+        m = re.search(r"SSID: (.+)", out)
+        if m:
+            s = re.search(r"signal: (-?\d+) dBm", out)
+            joined[a["dev"]] = {"ssid": m.group(1).strip(), "signal": int(s.group(1)) if s else None}
+    chosen = pick or (ads[0] if ads else None)
+    dev = live or (chosen["dev"] if chosen else "wlan0")
+    # The hotspot's own address range is also a very common home one; two networks on it at once get mixed up.
+    clash = ""
+    if live:
+        net = AP_IP.rsplit(".", 1)[0] + "."
+        clash = next((n for n, al in psutil.net_if_addrs().items() if n != live and not n.startswith(("lo", "docker"))
+                      for x in al if x.family == socket.AF_INET and x.address.startswith(net)), "")
+    return {"adapters": ads, "ap_adapter": chosen["mac"] if chosen else "", "ap_missing": bool(want and not pick),
+            "ap_dev": dev, "ap_live": live, "ap_clash": clash, "joined": joined}
 
 
 def hotspot_clients(dev="wlan0"):
@@ -788,6 +948,9 @@ class Poller(threading.Thread):
         d["throttled"] = int(m.group(1), 16) if m else None
         d["governor"] = read_file("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
         d["oc"] = read_oc()
+        d["oc_prof"] = read_oc_prof()
+        d["oc_extra"] = [s for s in (2, 3) if re.search(rf"^OC_EXTRA_{s}=1$", read_file(CONF), re.M)]
+        d["nvme"] = nvme_card()
 
         cur = psutil.net_io_counters(pernic=True)
         stats, addrs = psutil.net_if_stats(), psutil.net_if_addrs()
@@ -808,20 +971,16 @@ class Poller(threading.Thread):
         self.net_hist.append((trx, ttx))
         d["nics"], d["net_hist"] = nics, list(self.net_hist)
 
-        _, out = run(["iw", "dev", "wlan0", "link"], 3)
-        m = re.search(r"SSID: (.+)", out)
-        d["ssid"] = m.group(1).strip() if m else ""
-        m = re.search(r"signal: (-?\d+) dBm", out)
-        d["signal"] = int(m.group(1)) if m else None
-        rc, out = run(["nmcli", "-t", "-f", "NAME", "con", "show", "--active"], 4)
+        rc, out = run(["nmcli", "-t", "-f", "NAME,DEVICE", "con", "show", "--active"], 4)
         d["nm"] = rc == 0
-        d["ap_on"] = AP_CON in out.splitlines() if rc == 0 else False
+        d.update(wifi_state(out if rc == 0 else ""))
+        d["ap_on"] = bool(d["ap_live"])
         load_ap_settings()
         d["ap_ssid"] = AP_SSID
         d["shelf_url"] = shelf_url()
         d["ap_keep_data"] = ap_keeps_mobile_data()
         d["ap_band"] = "a" if re.search(r"^AP_BAND=a", read_file(CONF), re.M) else "bg"
-        clients = hotspot_clients() if d["ap_on"] else []
+        clients = hotspot_clients(d["ap_dev"]) if d["ap_on"] else []
         self.visitors.update(clients, d["ap_on"], now)
         d["people"] = len(self.visitors.active)
 
@@ -854,7 +1013,7 @@ def board_info():
             osname = line.split("=", 1)[1].strip('"')
     return {"model": model, "os": osname, "host": socket.gethostname(), "ncpu": psutil.cpu_count() or 1,
             "app": APP_NAME, "version": VERSION, "ssid": AP_SSID, "pass": AP_PASS, "ap_ip": AP_IP,
-            "shelf": SHELF_URL, "port": PORT, "oc_presets": OC_PRESETS, "user": current_user()}
+            "shelf": SHELF_URL, "port": PORT, "oc_presets": OC_PRESETS, "pi5": _is_pi5(), "user": current_user()}
 
 
 def qr_svg(text):
@@ -941,6 +1100,12 @@ def do_action(name, a):
         if problem:
             return None, problem
         return JOBS.start(f"Hotspot name → {ssid}", lambda job: run_helper("ap-set", ssid, pw, timeout=60)), None
+    if name == "ap-adapter":
+        ad = next((x for x in wifi_adapters() if x["mac"] == a.get("mac")), None)
+        if ad is None:
+            return None, "That Wi-Fi adapter isn't plugged in any more."
+        return JOBS.start(f"Hotspot adapter → {ad['label']}",
+                          lambda job: run_helper("ap-adapter", ad["mac"], timeout=90)), None
     if name == "ap-data":
         mode = a.get("mode")
         if mode not in ("keep", "share"):
@@ -958,6 +1123,24 @@ def do_action(name, a):
             return None, "bad profile"
         return JOBS.start(f"Overclock → {dict((p, f) for p, _, f in OC_PRESETS)[prof]}",
                           lambda job: run_helper("oc", prof)), None
+    if name == "site-off":
+        port = a.get("port")
+        if not isinstance(port, int) or not 0 < port < 65536:
+            return None, "bad port"
+        return JOBS.start(f"Turn off the web server at port {port}",
+                          lambda job: run_helper("sites", "stop", str(port), "forever" if a.get("keep") else "")), None
+    if name == "site-on":
+        return JOBS.start("Turn the web server on", lambda job: run_helper("sites", "start", str(a.get("id", ""))[:200])), None
+    if name == "oc-extra":
+        st, on = a.get("stage"), bool(a.get("on"))
+        if st not in (2, 3) or not _is_pi5():
+            return None, "bad stage"
+        return JOBS.start(f"Extra voltage at Stage {st}: {'ON' if on else 'OFF'}",
+                          lambda job: run_helper("oc-extra", str(st), "on" if on else "off")), None
+    if name in ("nvme-on", "nvme-off", "nvme-test"):
+        label = {"nvme-on": "NVMe full speed: on", "nvme-off": "NVMe full speed: off",
+                 "nvme-test": "SSD speed test (reads 2 GB, writes nothing)"}[name]
+        return JOBS.start(label, lambda job: run_helper("nvme", name.split("-")[1], timeout=180)), None
     if name == "kill":
         try:
             pid = int(a.get("pid"))
@@ -1093,6 +1276,12 @@ class Handler(BaseHTTPRequestHandler):
         # -- password needed from here on
         if not self.authed():
             return self.send(403, {"error": "Log in first"})
+        if p == "/api/sites":
+            rc, out = run_helper("sites", "list", timeout=60)
+            try:
+                return self.send(200, json.loads(next(x for x in out.splitlines() if x.startswith("{"))))
+            except (ValueError, StopIteration):
+                return self.send(200, {"on": [], "off": [], "error": (out.splitlines() or ["no answer"])[-1][:200]})
         if p == "/api/update":
             return self.send(200, update_state())
         if p == "/api/visitors":

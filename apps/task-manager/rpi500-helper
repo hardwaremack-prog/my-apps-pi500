@@ -7,7 +7,6 @@ AP_CON="RPI500-OPEN"              # NetworkManager's name for the profile (never
 AP_SSID_DEFAULT="RPI500-OPEN"     # Wi-Fi name and password, unless changed in the app
 AP_PASS_DEFAULT="fifty-seven57"
 AP_ADDR="192.168.1.250/24"
-AP_DEV="wlan0"
 OC_BEGIN="# >>> rpi500-taskmgr overclock >>>"
 OC_END="# <<< rpi500-taskmgr overclock <<<"
 GPU_BEGIN="# >>> rpi500-taskmgr graphics boost >>>"
@@ -20,6 +19,25 @@ if [ "$(id -u)" -ne 0 ]; then echo "rpi500-helper must run as root"; exit 1; fi
 DT="${RPI500_DT:-/proc/device-tree}"   # board info (override is for testing only)
 dt_read() { [ -r "$DT/$1" ] && tr -d '\0' < "$DT/$1"; }
 is_pi5() { dt_read compatible 2>/dev/null | grep -q bcm2712; }   # Pi 5 / 500 / 500+
+# Overclock stages and the voltage each CPU speed / graphics stage needs.
+#   Pi 5: over_voltage_delta in microvolts.   Pi 4: over_voltage steps (about 25 mV each).
+volt_key() { if is_pi5; then echo over_voltage_delta; else echo over_voltage; fi; }
+oc_stage_prof() { if is_pi5; then set -- "$1" 2600 2800 3000; else set -- "$1" 1900 2000 2147; fi; eval echo "\${$(( $1 + 1 ))}"; }
+cpu_volt() { case "$1" in 1900) echo 4 ;; 2000) echo 6 ;; 2147) echo 8 ;; 2600) echo 20000 ;; 2800) echo 50000 ;; 3000) echo 60000 ;; *) echo 0 ;; esac; }
+# Extra voltage (optional, Pi 5-class boards only): a little more at Stage 2 / 3, for a board that isn't quite stable there.
+extra_on() { grep -qs "^OC_EXTRA_$1=1" "$CONF"; }
+oc_volt() { if is_pi5 && [ "$1" = 2800 ] && extra_on 2; then echo 65000
+            elif is_pi5 && [ "$1" = 3000 ] && extra_on 3; then echo 75000; else cpu_volt "$1"; fi; }
+oc_fix_volt() {   # oc_fix_volt GRAPHICS_VOLTS — the overclock block's voltage: the higher of the two needs
+    local cur v; cur=$(sed -n "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^arm_freq=\([0-9]*\).*/\1/p" "$CFG" | head -1)
+    [ -n "$cur" ] || return 0
+    v=$(oc_volt "$cur"); [ "$1" -gt "$v" ] && v=$1
+    sed -i "/^${OC_BEGIN}\$/,/^${OC_END}\$/ s/^$(volt_key)=.*/$(volt_key)=$v/" "$CFG"; }
+gpu_volt() { if is_pi5; then case "$1" in 2) echo 20000 ;; 3) echo 30000 ;; *) echo 0 ;; esac
+             else case "$1" in 2) echo 4 ;; 3) echo 6 ;; *) echo 0 ;; esac; fi; }
+gpu_block_volt() {   # voltage the current graphics boost block asks for (0 if none)
+    local v; v=$(sed -n "/^${GPU_BEGIN}\$/,/^${GPU_END}\$/ s/^$(volt_key)=\([0-9]*\).*/\1/p" "$CFG" 2>/dev/null | head -1)
+    echo "${v:-0}"; }
 
 mem_avail_mb() { awk '/^MemAvailable:/{print int($2/1024)}' /proc/meminfo; }
 
@@ -52,6 +70,34 @@ ap_data_apply() {
     fi
 }
 
+# ---- which Wi-Fi adapter runs the hotspot
+# Remembered by the adapter's own hardware address, because wlan0 and wlan1 can swap places after a restart.
+# If the chosen adapter isn't plugged in, the built-in one is used, so the Pi can always be reached.
+SYSFS="${RPI500_SYSFS:-/sys}"       # overrides are for testing only
+wifi_devs() { local d; for d in "$SYSFS"/class/net/*; do [ -e "$d/phy80211" ] && echo "${d##*/}"; done; }
+wifi_mac() { tr 'A-F' 'a-f' 2>/dev/null < "$SYSFS/class/net/$1/phy80211/macaddress"; }
+wifi_usb() { readlink -f "$SYSFS/class/net/$1/device" 2>/dev/null | grep -q '/usb[0-9]'; }
+wifi_can_ap() {   # yes unless the driver clearly says it can't run a hotspot
+    local out; out=$(iw phy "$(cat "$SYSFS/class/net/$1/phy80211/name" 2>/dev/null)" info 2>/dev/null)
+    ! grep -q 'Supported interface modes' <<<"$out" || grep -Eq '^[[:space:]]*\* AP$' <<<"$out"
+}
+wifi_name() { if wifi_usb "$1"; then echo "USB Wi-Fi adapter ($1)"; else echo "built-in Wi-Fi ($1)"; fi; }
+ap_dev_builtin() {
+    local d
+    for d in $(wifi_devs); do wifi_usb "$d" || { echo "$d"; return 0; }; done
+    d=$(wifi_devs | head -1); echo "${d:-wlan0}"
+}
+ap_dev_of() {   # ap_dev_of MAC — that adapter's name right now
+    local d
+    for d in $(wifi_devs); do [ "$(wifi_mac "$d")" = "$1" ] && { echo "$d"; return 0; }; done
+    return 1
+}
+ap_dev_pick() { local m; m=$(conf_get AP_ADAPTER); { [ -n "$m" ] && ap_dev_of "$m"; } || ap_dev_builtin; }
+ap_dev_live() {   # the adapter the hotspot is running on right now
+    nmcli -t -f NAME,DEVICE con show --active 2>/dev/null | sed -n "s/^$AP_CON://p" | head -1
+}
+AP_DEV="$(ap_dev_pick)"
+
 valid_text() {   # valid_text STRING MIN MAX — plain printable characters only
     local v="$1"
     [ "${#v}" -ge "$2" ] && [ "${#v}" -le "$3" ] && LC_ALL=C grep -qx '[ -~]*' <<<"$v"
@@ -60,6 +106,65 @@ valid_text() {   # valid_text STRING MIN MAX — plain printable characters only
 set_conf() {   # set_conf KEY VALUE  (in /etc/rpi500-taskmgr.conf)
     touch "$CONF"; chmod 644 "$CONF"
     sed -i "/^$1=/d" "$CONF"; echo "$1=$2" >> "$CONF"
+}
+
+# ---- clock: a Pi has no clock battery, and a wrong date breaks apt, GitHub and every https download
+CLOCK_SVC=/etc/systemd/system/rpi500-clock.service
+CLOCK_TIMER=/etc/systemd/system/rpi500-clock.timer
+web_time() {   # prints the time (epoch seconds) from a web server's Date header, or nothing
+    local u d
+    # plain http first: it works while the date is wrong, when https can't
+    for u in http://deb.debian.org/debian/ http://archive.raspberrypi.com/ http://www.google.com/ \
+             http://www.msftconnecttest.com/connecttest.txt http://1.1.1.1/; do
+        d=$(curl -fsI --max-time 6 "$u" 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+        [ -n "$d" ] && date -d "$d" +%s 2>/dev/null && return 0
+    done
+    # last resort (networks that block plain http): read only the Date header over https without checking
+    # the certificate; nothing is downloaded or run, so this can only ever set the clock
+    for u in https://github.com/ https://www.google.com/; do
+        d=$(curl -skI --max-time 6 "$u" 2>/dev/null | tr -d '\r' | sed -n 's/^[Dd]ate: *//p' | head -1)
+        [ -n "$d" ] && date -d "$d" +%s 2>/dev/null && return 0
+    done
+    return 1
+}
+clock_fix() {   # clock_fix [quiet] — fix the date if it's more than 2 minutes off. 0 = right (now), 1 = couldn't check
+    local web now diff i q="${1:-}"
+    if [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" != yes ]; then
+        timedatectl set-ntp true >/dev/null 2>&1
+        systemctl restart systemd-timesyncd >/dev/null 2>&1
+        for i in $(seq 1 10); do
+            [ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" = yes ] && break
+            sleep 1
+        done
+    fi
+    # Check against a web server's clock too: works even where time servers are blocked (work networks).
+    web=$(web_time) || { [ -z "$q" ] && echo "   (couldn't reach a web server to check the clock)"; return 1; }
+    now=$(date +%s); diff=$(( web - now )); diff=${diff#-}
+    if [ "$diff" -gt 120 ]; then
+        echo "   The Pi's clock was wrong: $(date '+%b %d, %Y %I:%M %p')"
+        date -s "@$web" >/dev/null && echo "   Set it to:              $(date '+%b %d, %Y %I:%M %p')"
+        command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
+        hwclock -w >/dev/null 2>&1   # Pi 5 / 500: keep the real-time clock right too (needs its battery to survive power-off)
+    else
+        [ -z "$q" ] && echo "   Clock is right: $(date '+%b %d, %Y %I:%M %p')"
+    fi
+    return 0
+}
+clock_auto_on() {   # check the clock at start-up and every 15 minutes
+    printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: keep the date and time right" \
+        "After=network-online.target" "Wants=network-online.target" "" \
+        "[Service]" "Type=oneshot" "ExecStart=/usr/local/bin/rpi500-helper clock-fix quiet" > "$CLOCK_SVC"
+    printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: check the date and time regularly" "" \
+        "[Timer]" "OnBootSec=20s" "OnUnitActiveSec=15min" "" "[Install]" "WantedBy=timers.target" > "$CLOCK_TIMER"
+    systemctl daemon-reload
+    systemctl enable --now rpi500-clock.timer >/dev/null 2>&1
+}
+
+GOV_UNIT=/etc/systemd/system/rpi500-cpumode.service
+gov_keep_off() {
+    [ -f "$CONF" ] && sed -i '/^CPU_KEEP=/d' "$CONF"
+    systemctl disable rpi500-cpumode.service >/dev/null 2>&1
+    rm -f "$GOV_UNIT"; systemctl daemon-reload 2>/dev/null
 }
 
 # Hotspot band: 2.4 GHz (bg, channel 6) reaches farther and works with every device;
@@ -156,13 +261,139 @@ ap_ensure() {   # ap_ensure [band]  — create/refresh the hotspot profile
         wifi-sec.pairwise ccmp
         wifi-sec.group ccmp
         wifi-sec.pmf disable
+        802-11-wireless.powersave 2
         connection.autoconnect no
     )
     if nmcli -t -f NAME con show | grep -qxF "$AP_CON"; then
-        nmcli con modify "$AP_CON" "${props[@]}"
+        nmcli con modify "$AP_CON" connection.interface-name "$AP_DEV" "${props[@]}"
     else
         nmcli con add type wifi ifname "$AP_DEV" con-name "$AP_CON" ssid "$AP_SSID" "${props[@]}" >/dev/null
     fi
+}
+
+ap_nosleep() {   # Wi-Fi power saving makes a hotspot drop joins after a while ("tries and tries"), so keep it off
+    iw dev "${1:-$AP_DEV}" set power_save off >/dev/null 2>&1 || true
+}
+
+ap_start() {   # start the hotspot on AP_DEV, on the chosen band or else on 2.4 GHz
+    local band; band=$(ap_band)
+    if ap_ensure "$band" && nmcli con up "$AP_CON" >/dev/null 2>&1; then
+        echo "Hotspot $AP_SSID is up on $(band_name "$band") at ${AP_ADDR%/*} (password: $AP_PASS), using the $(wifi_name "$AP_DEV")"
+    elif [ "$band" = a ] && ap_ensure bg && nmcli con up "$AP_CON" >/dev/null 2>&1; then
+        # 5 GHz wouldn't start here (country rules or the chip said no) — never leave the Pi unreachable
+        echo "5 GHz wouldn't start here, so the hotspot is running on 2.4 GHz instead."
+        echo "Hotspot $AP_SSID is up on 2.4 GHz at ${AP_ADDR%/*} (password: $AP_PASS), using the $(wifi_name "$AP_DEV")"
+    else
+        return 1
+    fi
+    ap_nosleep "$(ap_dev_live)"
+    led_enabled && led_start >/dev/null
+    return 0
+}
+
+# ---- NVMe SSD at full speed (PCIe Gen 3)
+# Pi 5-class boards (Pi 5, 500+, CM5) run the PCIe lane to the SSD at Gen 2 unless config.txt asks for Gen 3,
+# which roughly doubles an NVMe SSD's top speed. Raspberry Pi doesn't certify Gen 3, so "nvme on" first tries
+# it for one restart only: in tryboot mode the bootloader reads tryboot.txt instead of config.txt, for that one
+# boot. If the SSD then runs at Gen 3 with no errors, it goes into config.txt for good. If the Pi freezes,
+# unplugging it and plugging it back in starts it with the normal config.txt, so nothing has changed.
+NVME_BEGIN="# >>> rpi500-taskmgr nvme full speed >>>"
+NVME_END="# <<< rpi500-taskmgr nvme full speed <<<"
+DEVDIR="${RPI500_DEVDIR:-/dev}"
+TRYBOOT_TXT="$(dirname "$CFG")/tryboot.txt"
+NVME_UNIT=/etc/systemd/system/rpi500-nvme-check.service
+
+dt_u32() {   # a number the bootloader left in the device tree (4 raw bytes, big-endian)
+    local h; h=$(od -An -tx1 -N4 "$DT/$1" 2>/dev/null | tr -d ' \n')
+    [ "${#h}" -eq 8 ] && echo $((16#$h))
+}
+tryboot_now() { [ "$(dt_u32 chosen/bootloader/tryboot)" = 1 ]; }   # this boot is the one-time test boot
+tryboot_ok() {   # the bootloader can do a one-time test boot, and tryboot.txt is free for us to use
+    [ -e "$DT/chosen/bootloader/tryboot" ] || return 1
+    grep -qs '^[[:space:]]*tryboot_a_b=1' "$(dirname "$CFG")/autoboot.txt" && return 1   # A/B boot setup: leave it alone
+    [ ! -e "$TRYBOOT_TXT" ] || grep -qxF "$NVME_BEGIN" "$TRYBOOT_TXT"   # never overwrite someone else's tryboot.txt
+}
+nvme_pci() {   # the NVMe SSD's PCIe device folder in /sys
+    local c
+    for c in "$SYSFS"/class/nvme/nvme*; do
+        [ -r "$c/device/current_link_speed" ] && { echo "$c/device"; return 0; }
+    done
+    return 1
+}
+nvme_blk() {   # the NVMe SSD's disk, e.g. nvme0n1
+    local c n
+    for c in "$SYSFS"/class/nvme/nvme*; do
+        [ -r "$c/device/current_link_speed" ] || continue
+        n="${c##*/}n1"
+        [[ "$n" =~ ^nvme[0-9]+n1$ ]] && [ -e "$SYSFS/block/$n" ] && { echo "$n"; return 0; }
+    done
+    return 1
+}
+gts_of() { sed -n 's/^[[:space:]]*\([0-9][0-9.]*\)[[:space:]]*GT\/s.*/\1/p' "$1" 2>/dev/null | head -1; }   # "8.0 GT/s PCIe" -> 8.0
+gen_of() { case "${1:-}" in 2.5*) echo 1 ;; 5*) echo 2 ;; 8*) echo 3 ;; 16*) echo 4 ;; 32*) echo 5 ;; *) echo 0 ;; esac; }
+nvme_gen() {   # nvme_gen current_link_speed|max_link_speed — as a PCIe generation (0 = no SSD)
+    local d; d=$(nvme_pci) || { echo 0; return 0; }
+    gen_of "$(gts_of "$d/$1")"
+}
+nvme_cfg_gen() {   # the PCIe speed config.txt asks for: its last pciex1_gen= setting, or 2 (the Pi's own default)
+    local g
+    g=$(sed -n 's/^[[:space:]]*dtparam[[:space:]]*=.*pciex1_gen=\([0-9]\).*/\1/p' "$CFG" 2>/dev/null | tail -1)
+    echo "${g:-2}"
+}
+nvme_others() {   # how many pciex1_gen= settings the file has outside this app's block
+    awk -v b="$NVME_BEGIN" -v e="$NVME_END" '$0 == b { s = 1 } $0 == e { s = 0; next }
+        !s && /^[ \t]*dtparam[ \t]*=/ && /pciex1_gen=/ { n++ } END { print n + 0 }' "$1" 2>/dev/null || echo 0
+}
+nvme_cfg_with() {   # nvme_cfg_with 3|2 FILE — prints FILE set to that PCIe speed
+    # Only this app's block and pciex1_gen= settings change. A pciex1_gen= that shares a line with other
+    # settings (dtparam=pciex1,pciex1_gen=3) loses just that part, so the SSD's slot itself stays switched on.
+    awk -v b="$NVME_BEGIN" -v e="$NVME_END" '
+        $0 == b { skip = 1; next }
+        skip { if ($0 == e) skip = 0; next }
+        /^[ \t]*dtparam[ \t]*=/ && /pciex1_gen=/ {
+            v = $0; sub(/^[ \t]*dtparam[ \t]*=[ \t]*/, "", v)
+            n = split(v, p, ","); keep = ""
+            for (i = 1; i <= n; i++) if (p[i] !~ /^[ \t]*pciex1_gen=/) keep = keep (keep == "" ? "" : ",") p[i]
+            if (keep == "") print "#" $0; else print "dtparam=" keep
+            next
+        }
+        { print }' "$2"
+    [ "$1" = 3 ] && printf '%s\n[all]\ndtparam=pciex1_gen=3\n%s\n' "$NVME_BEGIN" "$NVME_END"
+    return 0
+}
+nvme_set() {   # nvme_set 3|2 — write that PCIe speed into config.txt (backup kept)
+    local n; n=$(nvme_others "$CFG")
+    cp "$CFG" "$CFG.taskmgr-backup"
+    nvme_cfg_with "$1" "$CFG.taskmgr-backup" > "$CFG.tmp" && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
+    sync   # the boot partition is FAT: make sure it's on the drive before anyone pulls the plug
+    [ "$n" -gt 0 ] && echo "Also turned off $n PCIe speed setting(s) made outside this app (by hand or with raspi-config)."
+    return 0
+}
+nvme_read_speed() {   # MB/s reading 1 GB straight off the SSD, best of two (read-only: nothing is written)
+    local b out bytes secs mbs best=0 i
+    b=$(nvme_blk) || return 1
+    for i in 1 2; do
+        out=$(LC_ALL=C dd if="$DEVDIR/$b" of=/dev/null bs=4M count=256 iflag=direct 2>&1 | tail -1)
+        bytes=${out%% *}
+        secs=$(sed -n 's/.* copied, \([0-9.]*\) s,.*/\1/p' <<<"$out")
+        [[ "$bytes" =~ ^[0-9]+$ ]] && [ -n "$secs" ] || continue
+        mbs=$(awk -v b="$bytes" -v s="$secs" 'BEGIN { if (s > 0) printf "%d", b / s / 1000000; else print 0 }')
+        [ "$mbs" -gt "$best" ] && best=$mbs
+    done
+    [ "$best" -gt 0 ] && echo "$best"
+}
+nvme_link_errors() {   # link or SSD errors the kernel has logged since this boot
+    { if [ -n "${RPI500_KLOG:-}" ]; then cat "$RPI500_KLOG"   # (override is for testing only)
+      else journalctl -k -b -q --no-pager 2>/dev/null || dmesg 2>/dev/null; fi; } |
+        grep -Eic 'PCIe Bus Error|I/O error, dev nvme|nvme[0-9]+: (I/O [0-9]+ .*timeout|.*resetting controller|.*controller is down|.*Device not ready|.*Removing after probe failure)'
+}
+nvme_result() { set_conf NVME_RESULT "$1 $(date +%s) ${2:-0}"; }   # how the last full-speed test went, for the app
+nvme_trial_end() {   # tidy up after a full-speed test (finished, failed or cancelled)
+    [ -f "$CONF" ] && sed -i '/^NVME_TRIAL=/d' "$CONF"
+    grep -qsxF "$NVME_BEGIN" "$TRYBOOT_TXT" && rm -f "$TRYBOOT_TXT"
+    systemctl disable rpi500-nvme-check.service >/dev/null 2>&1
+    rm -f "$NVME_UNIT"; systemctl daemon-reload >/dev/null 2>&1
+    return 0
 }
 
 case "${1:-}" in
@@ -229,15 +460,14 @@ ap-up)
     ap_ensure || exit 1
     rfkill unblock wifi 2>/dev/null
     nmcli radio wifi on
-    band=$(ap_band)
-    if nmcli con up "$AP_CON" >/dev/null 2>&1; then
-        echo "Hotspot $AP_SSID is up on $(band_name "$band") at ${AP_ADDR%/*} (password: $AP_PASS)"
-        led_enabled && led_start >/dev/null
-    elif [ "$band" = a ] && ap_ensure bg && nmcli con up "$AP_CON" >/dev/null 2>&1; then
-        # 5 GHz wouldn't start here (country rules or the chip said no) — never leave the Pi unreachable
-        echo "5 GHz wouldn't start here, so the hotspot is running on 2.4 GHz instead."
-        echo "Hotspot $AP_SSID is up on 2.4 GHz at ${AP_ADDR%/*} (password: $AP_PASS)"
-        led_enabled && led_start >/dev/null
+    want=$(conf_get AP_ADAPTER)
+    [ -n "$want" ] && ! ap_dev_of "$want" >/dev/null &&
+        echo "The chosen Wi-Fi adapter isn't plugged in, so the $(wifi_name "$AP_DEV") is used."
+    if ap_start; then
+        :
+    elif [ "$AP_DEV" != "$(ap_dev_builtin)" ] && { echo "The hotspot wouldn't start on the $(wifi_name "$AP_DEV"), so trying the built-in Wi-Fi."
+            AP_DEV=$(ap_dev_builtin); ap_start; }; then
+        :
     else
         echo "Couldn't start the hotspot. Check the Wi-Fi country is set: sudo raspi-config → Localisation → WLAN Country"
         exit 1
@@ -267,6 +497,34 @@ ap-set)   # ap-set NAME PASSWORD   (or: ap-set --default)
             echo "The hotspot didn't restart. Start it again from the app."
         fi
     fi
+    ;;
+
+ap-adapter)   # ap-adapter MAC — which Wi-Fi adapter runs the hotspot
+    mac=$(tr 'A-F' 'a-f' <<<"${2:-}")
+    [[ "$mac" =~ ^([0-9a-f]{2}:){5}[0-9a-f]{2}$ ]] || {
+        for d in $(wifi_devs); do echo "$([ "$d" = "$AP_DEV" ] && echo '*' || echo ' ') $(wifi_mac "$d")  $(wifi_name "$d")"; done
+        echo "usage: rpi500-helper ap-adapter ADDRESS   (* = used for the hotspot)"; exit 2; }
+    new=$(ap_dev_of "$mac") || { echo "That Wi-Fi adapter isn't plugged in any more."; exit 1; }
+    wifi_can_ap "$new" || { echo "The $(wifi_name "$new") can't run a hotspot (its driver doesn't support it)."; exit 1; }
+    old_mac=$(conf_get AP_ADAPTER); live=$(ap_dev_live)
+    set_conf AP_ADAPTER "$mac"; AP_DEV="$new"
+    if [ -z "$live" ]; then
+        ap_ensure || exit 1
+        echo "The hotspot will use the $(wifi_name "$new")."
+        exit 0
+    fi
+    [ "$live" = "$new" ] && { echo "The hotspot is already on the $(wifi_name "$new")."; exit 0; }
+    nmcli con down "$AP_CON" >/dev/null 2>&1
+    rfkill unblock wifi 2>/dev/null
+    if ap_start; then
+        nmcli dev set "$live" autoconnect yes >/dev/null 2>&1   # the other adapter is free to join your Wi-Fi again
+        exit 0
+    fi
+    # Put everything back the way it was
+    if [ -n "$old_mac" ]; then set_conf AP_ADAPTER "$old_mac"; else sed -i '/^AP_ADAPTER=/d' "$CONF"; fi
+    echo "The hotspot wouldn't start on the $(wifi_name "$new"), so it's going back to the $(wifi_name "$live")."
+    AP_DEV="$live"; ap_start || echo "It didn't restart there either. Start it again from the app."
+    exit 1
     ;;
 
 ap-data)   # ap-data keep | share | status
@@ -324,10 +582,34 @@ ap-band)
     fi
     ;;
 
+ap-restart)   # stop and start the hotspot again (fixes devices that can't join, without rebooting the Pi)
+    ap_is_up || { echo "The hotspot isn't on."; exit 1; }
+    live=$(ap_dev_live); AP_DEV="${live:-$AP_DEV}"
+    nmcli con down "$AP_CON" >/dev/null 2>&1
+    sleep 2
+    if ap_start; then echo "Hotspot restarted. Devices can join again."
+    else echo "The hotspot didn't come back. Press Start hotspot, or reboot."; exit 1; fi
+    ;;
+ap-check)   # what to look at when devices can't join the hotspot
+    live=$(ap_dev_live)
+    if [ -z "$live" ]; then echo "Hotspot: off"; exit 0; fi
+    echo "Hotspot: $AP_SSID on $live ($(band_name "$(ap_band)"))"
+    echo "Power saving: $(iw dev "$live" get power_save 2>/dev/null | sed 's/.*: //') (should be off)"
+    echo "Profile power saving: $(nmcli -g 802-11-wireless.powersave con show "$AP_CON" 2>/dev/null) (2 = off)"
+    echo "Devices joined now: $(iw dev "$live" station dump 2>/dev/null | grep -c '^Station')"
+    echo "DHCP leases handed out: $(cat /var/lib/NetworkManager/dnsmasq-"$live".leases 2>/dev/null | wc -l)"
+    echo "Clock: $(date '+%b %d, %Y %I:%M %p') · up $(uptime -p 2>/dev/null)"
+    echo "--- Wi-Fi chip messages (newest last):"
+    dmesg 2>/dev/null | grep -iE 'brcmf|ieee80211|cfg80211' | tail -8
+    echo "--- Hotspot log, last 30 minutes (newest last):"
+    journalctl -u NetworkManager --since "30 min ago" --no-pager -o cat 2>/dev/null \
+        | grep -iE "$live|$AP_CON|dnsmasq|sta|auth|assoc|dhcp" | tail -15
+    ;;
 ap-down)
     # Stop the hotspot and hand Wi-Fi back to your saved networks.
     # (Never use "nmcli device connect" here: it treats the hotspot as a network to join
     #  and switches it straight back on.)
+    was_on=$(ap_dev_live)
     for _ in 1 2 3; do
         ap_is_up || break
         nmcli con down "$AP_CON" >/dev/null 2>&1
@@ -339,11 +621,12 @@ ap-down)
         exit 1
     fi
     echo "Hotspot stopped"
+    AP_DEV="${was_on:-$AP_DEV}"
     nmcli dev set "$AP_DEV" autoconnect yes >/dev/null 2>&1
     nmcli dev wifi rescan >/dev/null 2>&1
-    wifi_joined() {   # prints the Wi-Fi network wlan0 is on (never the hotspot)
-        nmcli -t -f DEVICE,STATE,CONNECTION dev 2>/dev/null |
-            awk -F: -v d="$AP_DEV" -v ap="$AP_CON" '$1==d && $2=="connected" && $3!=ap {print $3; exit}'
+    wifi_joined() {   # prints the Wi-Fi network the Pi is on (never the hotspot)
+        nmcli -t -f TYPE,STATE,CONNECTION dev 2>/dev/null |
+            awk -F: -v ap="$AP_CON" '$1=="wifi" && $2=="connected" && $3!=ap {print $3; exit}'
     }
     # Give NetworkManager a few seconds to rejoin a saved network by itself
     for _ in 1 2 3 4 5 6 7 8; do
@@ -367,10 +650,11 @@ ap-down)
 
 oc)
     prof="${2:-}"
+    case "$prof" in 1|2|3) prof=$(oc_stage_prof "$prof") ;; esac
     if is_pi5; then
-        case "$prof" in stock|2600|2800|3000) ;; *) echo "On this Pi the profile must be stock, 2600, 2800 or 3000"; exit 2 ;; esac
+        case "$prof" in stock|2600|2800|3000) ;; *) echo "On this Pi the profile must be stock, 1, 2, 3 (or 2600, 2800, 3000)"; exit 2 ;; esac
     else
-        case "$prof" in stock|2000|2147) ;; *) echo "On this Pi the profile must be stock, 2000 or 2147"; exit 2 ;; esac
+        case "$prof" in stock|1900|2000|2147) ;; *) echo "On this Pi the profile must be stock, 1, 2, 3 (or 1900, 2000, 2147)"; exit 2 ;; esac
     fi
     cp "$CFG" "$CFG.taskmgr-backup"
     sed -i "/^${OC_BEGIN}\$/,/^${OC_END}\$/d" "$CFG"
@@ -390,30 +674,82 @@ oc)
             "$CFG.taskmgr-backup" | sed "/^${OC_BEGIN}\$/,/^${OC_END}\$/d; /^${other_b}\$/,/^${other_e}\$/d" > "$CFG.tmp" && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
         echo "Turned off $n_off other overclock line(s) in config.txt (kept, with # in front)."
     fi
-    case "$prof" in
-        2000) printf '%s\n[all]\narm_freq=2000\nover_voltage=6\n%s\n' "$OC_BEGIN" "$OC_END" >> "$CFG" ;;
-        2147) printf '%s\n[all]\narm_freq=2147\nover_voltage=8\ngpu_freq=750\n%s\n' "$OC_BEGIN" "$OC_END" >> "$CFG" ;;
-        2600) printf '%s\n[all]\narm_freq=2600\nover_voltage_delta=20000\n%s\n' "$OC_BEGIN" "$OC_END" >> "$CFG" ;;
-        2800) printf '%s\n[all]\narm_freq=2800\nover_voltage_delta=50000\n%s\n' "$OC_BEGIN" "$OC_END" >> "$CFG" ;;
-        3000) printf '%s\n[all]\narm_freq=3000\nover_voltage_delta=60000\n%s\n' "$OC_BEGIN" "$OC_END" >> "$CFG" ;;
-    esac
+    if [ "$prof" != stock ]; then
+        # The overclock block comes after the graphics boost block, so its voltage is the one the Pi uses:
+        # take whichever is higher, what this CPU speed needs or what the graphics boost needs.
+        v=$(oc_volt "$prof"); g=$(gpu_block_volt); [ "$g" -gt "$v" ] && v=$g
+        { printf '%s\n[all]\narm_freq=%s\n%s=%s\n' "$OC_BEGIN" "$prof" "$(volt_key)" "$v"
+          [ "$prof" = 2147 ] && echo "gpu_freq=750"
+          printf '%s\n' "$OC_END"; } >> "$CFG"
+    fi
     echo "Saved to $CFG (backup: $CFG.taskmgr-backup). Reboot to apply."
     ;;
 
 gpu-boost)
-    # Pi 5-class boards: graphics chip 910 -> 1000 MHz. Kept in its own block, independent of the CPU speed.
-    case "${2:-}" in on|off) ;; *) echo "usage: rpi500-helper gpu-boost on|off"; exit 2 ;; esac
-    is_pi5 || { echo "Graphics boost is only offered on Pi 5-class boards"; exit 1; }
+    # Graphics chip speed-up, kept in its own block, independent of the CPU speed.
+    #   Pi 5 / 500 / 500+: 910 -> 1000 (stage 1), 1100 (stage 2, small voltage step), 1150 MHz (stage 3, experimental).
+    #   Pi 4 / 400:        500 -> 600  (stage 1), 700  (stage 2, small voltage step), 750 MHz  (stage 3, over_voltage=6).
+    # Placed before the overclock block. The overclock block's voltage is kept at the higher of the two needs
+    # (fixed up below), and the 2.15 GHz preset's own gpu_freq=750 is never lower than any stage.
+    lvl="${2:-}"; [ "$lvl" = on ] && lvl=1
+    case "$lvl" in 1|2|3|off) ;; *) echo "usage: rpi500-helper gpu-boost 1|2|3|off"; exit 2 ;; esac
+    extra=""; gv=0
+    if is_pi5; then
+        g_off=910
+        case "$lvl" in 1) g_on=1000 ;; 2) g_on=1100 ;; 3) g_on=1150 ;; esac
+    else
+        g_off=500
+        case "$lvl" in 1) g_on=600 ;; 2) g_on=700 ;; 3) g_on=750 ;; esac
+    fi
+    [ "$lvl" != off ] && gv=$(gpu_volt "$lvl")
+    [ "$gv" -gt 0 ] && extra="$(volt_key)=$gv"
     cp "$CFG" "$CFG.taskmgr-backup"
     sed -i "/^${GPU_BEGIN}\$/,/^${GPU_END}\$/d" "$CFG"
-    if [ "$2" = on ]; then
-        printf '%s\n[all]\ngpu_freq=1000\n%s\n' "$GPU_BEGIN" "$GPU_END" >> "$CFG"
-        echo "Graphics boost on (1000 MHz). Reboot to apply."
+    if [ "$lvl" != off ]; then
+        blk=$(printf '%s\n[all]\ngpu_freq=%s\n' "$GPU_BEGIN" "$g_on"; [ -n "$extra" ] && echo "$extra"; printf '%s' "$GPU_END")
+        if grep -qxF "$OC_BEGIN" "$CFG"; then
+            # rebuild: copy without the old graphics block, then put the new one just before the overclock block
+            GB="$GPU_BEGIN" GE="$GPU_END" OB="$OC_BEGIN" BLK="$blk" awk \
+                '$0==ENVIRON["GB"]{skip=1} skip{if($0==ENVIRON["GE"])skip=0; next} $0==ENVIRON["OB"]{print ENVIRON["BLK"]} {print}' \
+                "$CFG.taskmgr-backup" > "$CFG.tmp" \
+                && cat "$CFG.tmp" > "$CFG" && rm -f "$CFG.tmp"
+        else
+            printf '%s\n' "$blk" >> "$CFG"
+        fi
+        echo "Graphics boost stage $lvl ($g_on MHz). Reboot to apply."
     else
-        echo "Graphics boost off (normal 910 MHz). Reboot to apply."
+        echo "Graphics boost off (normal $g_off MHz). Reboot to apply."
+    fi
+    # keep the CPU overclock's voltage (which the Pi uses, being later in the file) at the higher of the two needs
+    oc_fix_volt "$gv"
+    ;;
+
+oc-extra)   # oc-extra 2|3 on|off — a little more voltage whenever that CPU stage is used (Pi 5-class boards)
+    st="${2:-}"; sw="${3:-}"
+    case "$st:$sw" in 2:on|2:off|3:on|3:off) ;; *) echo "usage: rpi500-helper oc-extra 2|3 on|off"; exit 2 ;; esac
+    is_pi5 || { echo "Extra voltage is for the Pi 5, 500 and 500+. The Pi 4 and 400 already use as much as they should."; exit 2; }
+    if [ "$sw" = on ]; then set_conf "OC_EXTRA_$st" 1; else set_conf "OC_EXTRA_$st" 0; fi
+    if grep -qxF "$OC_BEGIN" "$CFG" && sed -n "/^${OC_BEGIN}\$/,/^${OC_END}\$/p" "$CFG" | grep -qx "arm_freq=$(oc_stage_prof "$st")"; then
+        cp "$CFG" "$CFG.taskmgr-backup"; oc_fix_volt "$(gpu_block_volt)"
+        echo "Extra voltage at Stage $st is $sw. Reboot to apply."
+    else
+        echo "Extra voltage at Stage $st is $sw. It's used when the CPU is set to Stage $st."
     fi
     ;;
 
+gfx-install)   # installs glmark2, the graphics benchmark the Graphics test uses
+    export DEBIAN_FRONTEND=noninteractive
+    ok=0
+    for pkg in glmark2-es2-wayland glmark2-es2 glmark2-wayland glmark2; do
+        apt-get install -y "$pkg" >/dev/null 2>&1 && ok=1
+    done
+    if [ "$ok" = 0 ]; then
+        apt-get update -qq >/dev/null 2>&1
+        for pkg in glmark2-es2-wayland glmark2-es2; do apt-get install -y "$pkg" >/dev/null 2>&1 && ok=1; done
+    fi
+    [ "$ok" = 1 ] && echo "Graphics benchmark (glmark2) installed." \
+        || { echo "Couldn't install glmark2. Is the Pi online? Try: sudo apt install glmark2-es2-wayland"; exit 1; }
+    ;;
 gov)
     g="${2:-}"
     case "$g" in powersave|ondemand|performance) ;; *) echo "mode must be powersave, ondemand or performance"; exit 2 ;; esac
@@ -421,7 +757,237 @@ gov)
     if [ "$g" = ondemand ] && ! grep -qw ondemand <<<"$avail"; then g=schedutil; fi
     grep -qw "$g" <<<"$avail" || { echo "This kernel doesn't offer '$g' (has: $avail)"; exit 1; }
     for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$g" > "$f"; done
-    echo "CPU mode set to $g (resets to normal after a reboot)"
+    if [ "$g" = performance ] && [ "$(conf_get CPU_KEEP)" = performance ]; then
+        echo "CPU mode set to Full speed (kept after restarts)"
+    else
+        [ "$(conf_get CPU_KEEP)" = performance ] && gov_keep_off   # picked another mode: stop forcing Full speed
+        echo "CPU mode set to $g (resets to normal after a reboot)"
+    fi
+    ;;
+clock-fix)   # clock-fix [quiet] — set the date and time from the internet if they're off
+    if [ "${2:-}" = quiet ]; then clock_fix quiet; exit $?; fi
+    echo "Checking the Pi's date and time…"
+    if clock_fix; then echo "Date and time: $(date '+%A %B %d, %Y  %I:%M %p')"; else
+        echo "Couldn't reach the internet to check the time. Connect to a network with internet and try again."; exit 1; fi
+    ;;
+clock-auto)   # clock-auto on|off|status — keep the clock right automatically (on by default)
+    case "${2:-status}" in
+    on) clock_auto_on; echo "The Pi now checks its date and time at start-up and every 15 minutes." ;;
+    off) systemctl disable --now rpi500-clock.timer >/dev/null 2>&1; rm -f "$CLOCK_SVC" "$CLOCK_TIMER"
+         systemctl daemon-reload; echo "Automatic clock checks are off." ;;
+    status) systemctl is-enabled rpi500-clock.timer >/dev/null 2>&1 && echo on || echo off ;;
+    *) echo "usage: rpi500-helper clock-auto on|off|status"; exit 2 ;;
+    esac
+    ;;
+time-tz)   # time-tz ZONE — set the time zone (e.g. America/Detroit)
+    z="${2:-}"
+    timedatectl list-timezones 2>/dev/null | grep -qxF "$z" || { echo "Unknown time zone: $z"; exit 2; }
+    timedatectl set-timezone "$z" && echo "Time zone set to $z. It's now $(date '+%I:%M %p %Z')."
+    ;;
+time-set)   # time-set "YYYY-MM-DD HH:MM[:SS]" — set the clock by hand (turns internet time off, or it would undo this)
+    t="${2:-}"
+    [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{1,2}:[0-9]{2}(:[0-9]{2})?$ ]] || { echo "Use the form YYYY-MM-DD HH:MM"; exit 2; }
+    date -d "$t" >/dev/null 2>&1 || { echo "That isn't a real date and time: $t"; exit 2; }
+    timedatectl set-ntp false >/dev/null 2>&1
+    systemctl disable --now rpi500-clock.timer >/dev/null 2>&1
+    touch "$CLOCK_TIMER.manual"   # remembered, so updating the Task Manager doesn't switch internet time back on
+    date -s "$t" >/dev/null || { echo "Couldn't set the clock"; exit 1; }
+    hwclock -w >/dev/null 2>&1; command -v fake-hwclock >/dev/null && fake-hwclock save >/dev/null 2>&1
+    echo "Clock set to $(date '+%A %B %d, %Y %I:%M:%S %p'). Internet time is off until you switch it back on."
+    ;;
+time-auto)   # time-auto on|off|status — internet time (time servers + the Task Manager's own check)
+    case "${2:-status}" in
+    on) rm -f "$CLOCK_TIMER.manual"; timedatectl set-ntp true >/dev/null 2>&1; clock_auto_on; clock_fix quiet
+        echo "Internet time is on: $(date '+%A %B %d, %Y %I:%M %p')" ;;
+    off) timedatectl set-ntp false >/dev/null 2>&1; systemctl disable --now rpi500-clock.timer >/dev/null 2>&1
+         touch "$CLOCK_TIMER.manual"
+         echo "Internet time is off. The clock keeps running; set it by hand if it drifts." ;;
+    status) [ "$(timedatectl show -p NTP --value 2>/dev/null)" = yes ] && echo on || echo off ;;
+    *) echo "usage: rpi500-helper time-auto on|off|status"; exit 2 ;;
+    esac
+    ;;
+time-ntp)   # time-ntp "server1 server2" | default — which time servers to use (e.g. a work time server)
+    d=/etc/systemd/timesyncd.conf.d; f="$d/rpi500-taskmgr.conf"
+    if [ "${2:-default}" = default ]; then
+        rm -f "$f"; echo "Using the normal time servers."
+    else
+        list="$2"
+        LC_ALL=C grep -qE '^[A-Za-z0-9.: -]{1,300}$' <<<"$list" || { echo "Server names can only use letters, numbers, dots, colons and spaces"; exit 2; }
+        mkdir -p "$d"; printf '[Time]\nNTP=%s\n' "$list" > "$f"; echo "Time servers: $list"
+    fi
+    systemctl restart systemd-timesyncd >/dev/null 2>&1
+    ;;
+rtc-save)   # rtc-save — copy the Pi's time into its real-time clock (Pi 5 / 500 / CM5)
+    [ -e /dev/rtc0 ] || { echo "This Pi has no real-time clock."; exit 1; }
+    hwclock -w && echo "Saved $(date '+%b %d, %Y %I:%M:%S %p') to the real-time clock."
+    ;;
+rtc-charge)   # rtc-charge on|off|status — charge the clock battery (only for a RECHARGEABLE ML-2020/ML-2032 cell)
+    RTC_BEGIN="# >>> rpi500-taskmgr clock battery >>>"; RTC_END="# <<< rpi500-taskmgr clock battery <<<"
+    is_pi5 || { echo "Only Pi 5-class boards have a clock battery connector."; exit 1; }
+    case "${2:-status}" in
+    on) cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${RTC_BEGIN}\$/,/^${RTC_END}\$/d" "$CFG"
+        printf '%s\n[all]\ndtparam=rtc_bbat_vchg=3000000\n%s\n' "$RTC_BEGIN" "$RTC_END" >> "$CFG"
+        echo "Clock battery charging on (3.0 V). Reboot to apply. Only use this with a rechargeable cell." ;;
+    off) cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${RTC_BEGIN}\$/,/^${RTC_END}\$/d" "$CFG"
+         echo "Clock battery charging off. Reboot to apply." ;;
+    status) grep -qxF "$RTC_BEGIN" "$CFG" && echo on || echo off ;;
+    *) echo "usage: rpi500-helper rtc-charge on|off|status"; exit 2 ;;
+    esac
+    ;;
+wifi-builtin)   # wifi-builtin off [keep] | on | status — the built-in Wi-Fi only (USB adapters keep working)
+    # Wi-Fi and Bluetooth share one radio chip on a Pi, so switching Wi-Fi off gives Bluetooth the radio to itself.
+    WB_BEGIN="# >>> rpi500-taskmgr built-in wifi off >>>"; WB_END="# <<< rpi500-taskmgr built-in wifi off <<<"
+    rk=""
+    for d in $(wifi_devs); do
+        wifi_usb "$d" && continue
+        for r in "$SYSFS/class/net/$d/phy80211"/rfkill*; do [ -e "$r" ] && rk="${r##*/rfkill}"; done
+        [ -n "$rk" ] && { set_conf WIFI_BUILTIN_RFKILL "$rk"; break; }
+    done
+    [ -n "$rk" ] || rk="$(conf_get WIFI_BUILTIN_RFKILL)"   # the interface disappears while it's blocked
+    blocked() { [ -n "$rk" ] && [ "$(cat "$SYSFS/class/rfkill/rfkill$rk/soft" 2>/dev/null)" = 1 ]; }
+    kept() { grep -qxF "$WB_BEGIN" "$CFG"; }
+    case "${2:-status}" in
+    off)
+        [ -n "$rk" ] || { kept && { echo "The built-in Wi-Fi is already off (until you switch it on)."; exit 0; }
+                          echo "Couldn't find the built-in Wi-Fi."; exit 1; }
+        live=$(ap_dev_live)
+        if [ -n "$live" ] && ! wifi_usb "$live"; then nmcli con down "$AP_CON" >/dev/null 2>&1; led_stop >/dev/null; echo "Stopped the hotspot (it was using the built-in Wi-Fi)."; fi
+        rfkill block "$rk" && echo "Built-in Wi-Fi is off. Bluetooth has the radio to itself."
+        if [ "${3:-}" = keep ]; then
+            ovl=disable-wifi; is_pi5 && ovl=disable-wifi-pi5
+            cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${WB_BEGIN}\$/,/^${WB_END}\$/d" "$CFG"
+            printf '%s\n[all]\ndtoverlay=%s\n%s\n' "$WB_BEGIN" "$ovl" "$WB_END" >> "$CFG"
+            echo "It stays off after restarts too."
+        fi
+        ;;
+    on)
+        if kept; then cp "$CFG" "$CFG.taskmgr-backup"; sed -i "/^${WB_BEGIN}\$/,/^${WB_END}\$/d" "$CFG"; fi
+        if [ -n "$rk" ] && [ -e "$SYSFS/class/rfkill/rfkill$rk" ]; then
+            rfkill unblock "$rk"; nmcli radio wifi on >/dev/null 2>&1
+            echo "Built-in Wi-Fi is on."
+        else
+            echo "Built-in Wi-Fi will be back after a restart (it was switched off at start-up)."
+        fi
+        ;;
+    status) if blocked || { kept && [ -z "$(for d in $(wifi_devs); do wifi_usb "$d" || echo "$d"; done)" ]; }; then
+                kept && echo "off kept" || echo "off"; else kept && echo "on kept" || echo on; fi ;;
+    *) echo "usage: rpi500-helper wifi-builtin off [keep] | on | status"; exit 2 ;;
+    esac
+    ;;
+screen-blank)   # screen-blank on|off|status — turn the screen off after a while with nothing happening
+    command -v raspi-config >/dev/null || { echo "raspi-config isn't installed"; exit 1; }
+    case "${2:-status}" in
+    on) raspi-config nonint do_blanking 0 && echo "Screen blanking on (takes effect after a restart)." ;;
+    off) raspi-config nonint do_blanking 1 && echo "Screen blanking off: the screen stays on (after a restart)." ;;
+    status) [ "$(raspi-config nonint get_blanking 2>/dev/null)" = 0 ] && echo on || echo off ;;
+    *) echo "usage: rpi500-helper screen-blank on|off|status"; exit 2 ;;
+    esac
+    ;;
+ssh-set)   # ssh-set on|off|status — log in to the Pi from another computer
+    case "${2:-status}" in
+    on) systemctl enable --now ssh >/dev/null 2>&1 && echo "SSH is on: ssh $(logname 2>/dev/null || echo you)@$(hostname -I | awk '{print $1}')" ;;
+    off) systemctl disable --now ssh >/dev/null 2>&1; echo "SSH is off." ;;
+    status) systemctl is-active ssh >/dev/null 2>&1 && echo on || echo off ;;
+    *) echo "usage: rpi500-helper ssh-set on|off|status"; exit 2 ;;
+    esac
+    ;;
+gov-idle)   # gov-idle on|off — used while nobody's using the Pi: Battery saver, then back to what it was
+    before=/run/rpi500-gov-before
+    case "${2:-}" in
+    on) [ -f "$before" ] || cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor > "$before" 2>/dev/null
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo powersave > "$f"; done ;;
+    off) g=$(cat "$before" 2>/dev/null); rm -f "$before"
+         case "$g" in powersave|ondemand|performance|schedutil|conservative) ;; *) g=ondemand ;; esac
+         [ "$(conf_get CPU_KEEP)" = performance ] && g=performance
+         for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo "$g" > "$f"; done ;;
+    *) echo "usage: rpi500-helper gov-idle on|off"; exit 2 ;;
+    esac
+    ;;
+power-in)   # power-in shutdown|restart MINUTES | cancel | status
+    case "${2:-status}" in
+    shutdown|restart)
+        m="${3:-}"; [[ "$m" =~ ^[0-9]{1,4}$ ]] || { echo "Minutes must be a number"; exit 2; }
+        shutdown "$([ "$2" = restart ] && echo -r || echo -h)" "+$m" >/dev/null 2>&1 \
+            && echo "The Pi will $([ "$2" = restart ] && echo restart || echo shut down) in $m minute(s), at $(date -d "+$m min" '+%I:%M %p')." ;;
+    cancel) shutdown -c >/dev/null 2>&1; echo "Cancelled." ;;
+    status) f=/run/systemd/shutdown/scheduled
+            if [ -f "$f" ]; then u=$(sed -n 's/^USEC=//p' "$f"); m=$(sed -n 's/^MODE=//p' "$f")
+                 echo "$m $(date -d "@$((u / 1000000))" '+%I:%M %p')"; else echo none; fi ;;
+    *) echo "usage: rpi500-helper power-in shutdown|restart MINUTES | cancel | status"; exit 2 ;;
+    esac
+    ;;
+power-daily)   # power-daily shutdown HH:MM [WAKE_HH:MM] | restart HH:MM | off | status
+    PW_SVC=/etc/systemd/system/rpi500-power.service; PW_TMR=/etc/systemd/system/rpi500-power.timer
+    hm() { [[ "$1" =~ ^([01]?[0-9]|2[0-3]):[0-5][0-9]$ ]]; }
+    case "${2:-status}" in
+    shutdown|restart)
+        hm "${3:-}" || { echo "Time must be HH:MM (24-hour)"; exit 2; }
+        wake="${4:-}"
+        if [ -n "$wake" ]; then
+            hm "$wake" || { echo "Wake time must be HH:MM (24-hour)"; exit 2; }
+            [ -e /sys/class/rtc/rtc0/wakealarm ] || { echo "This Pi can't wake itself up (only Pi 5 / 500 have the clock for it)."; exit 1; }
+        fi
+        set_conf POWER_ACTION "$2"; set_conf POWER_AT "$3"; set_conf POWER_WAKE "$wake"
+        printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: daily $2" "" "[Service]" "Type=oneshot" \
+            "ExecStart=/usr/local/bin/rpi500-helper power-run" > "$PW_SVC"
+        printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: daily $2 at $3" "" "[Timer]" "OnCalendar=*-*-* $3:00" \
+            "" "[Install]" "WantedBy=timers.target" > "$PW_TMR"
+        systemctl daemon-reload; systemctl enable --now rpi500-power.timer >/dev/null 2>&1
+        echo "Every day at $3 the Pi will $([ "$2" = restart ] && echo restart || echo shut down)$([ -n "$wake" ] && echo ", and wake up again at $wake")." ;;
+    off) systemctl disable --now rpi500-power.timer >/dev/null 2>&1; rm -f "$PW_SVC" "$PW_TMR"; systemctl daemon-reload
+         set_conf POWER_ACTION ""; echo "No daily shut-down or restart." ;;
+    status) if systemctl is-enabled rpi500-power.timer >/dev/null 2>&1; then
+                echo "$(conf_get POWER_ACTION) $(conf_get POWER_AT) $(conf_get POWER_WAKE)"; else echo none; fi ;;
+    *) echo "usage: rpi500-helper power-daily shutdown HH:MM [WAKE] | restart HH:MM | off | status"; exit 2 ;;
+    esac
+    ;;
+power-run)   # run by rpi500-power.timer
+    act="$(conf_get POWER_ACTION)"; wake="$(conf_get POWER_WAKE)"
+    case "$act" in
+    restart) systemctl reboot ;;
+    shutdown)
+        if [ -n "$wake" ] && [ -e /sys/class/rtc/rtc0/wakealarm ]; then
+            t=$(date -d "$wake" +%s); [ "$t" -le "$(date +%s)" ] && t=$(date -d "tomorrow $wake" +%s)
+            echo 0 > /sys/class/rtc/rtc0/wakealarm; echo "$t" > /sys/class/rtc/rtc0/wakealarm
+            hwclock -w >/dev/null 2>&1
+            systemctl halt        # Pi 5: the real-time clock alarm starts it again from halt
+        else
+            systemctl poweroff
+        fi ;;
+    esac
+    ;;
+wake-in)   # wake-in MINUTES — shut down now and start again by itself after MINUTES (Pi 5 / 500)
+    m="${2:-}"; [[ "$m" =~ ^[0-9]{1,5}$ ]] && [ "$m" -ge 2 ] || { echo "Minutes must be 2 or more"; exit 2; }
+    [ -e /sys/class/rtc/rtc0/wakealarm ] || { echo "This Pi can't wake itself up (only Pi 5 / 500 have the clock for it)."; exit 1; }
+    hwclock -w >/dev/null 2>&1
+    echo 0 > /sys/class/rtc/rtc0/wakealarm; echo "+$((m * 60))" > /sys/class/rtc/rtc0/wakealarm
+    echo "Shutting down. The Pi starts again by itself at $(date -d "+$m min" '+%I:%M %p')."
+    systemctl halt
+    ;;
+gov-keep)   # gov-keep on|off|status — keep Full speed after every restart
+    case "${2:-status}" in
+    on)
+        set_conf CPU_KEEP performance
+        printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: keep CPU at Full speed" \
+            "After=raspi-config.service" "" \
+            "[Service]" "Type=simple" "ExecStart=/usr/local/bin/rpi500-helper gov-boot" "" \
+            "[Install]" "WantedBy=multi-user.target" > "$GOV_UNIT"
+        systemctl daemon-reload; systemctl enable rpi500-cpumode.service >/dev/null 2>&1
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f"; done
+        echo "Full speed is on, and will stay on after restarts."
+        ;;
+    off) gov_keep_off; echo "Full speed is no longer kept. After a restart the Pi goes back to Balanced." ;;
+    status) [ "$(conf_get CPU_KEEP)" = performance ] && echo on || echo off ;;
+    *) echo "usage: rpi500-helper gov-keep on|off|status"; exit 2 ;;
+    esac
+    ;;
+gov-boot)   # run at boot by rpi500-cpumode.service
+    [ "$(conf_get CPU_KEEP)" = performance ] || exit 0
+    # set it now, and again a minute later in case Raspberry Pi OS sets its own default after us
+    for pass in 1 2; do
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo performance > "$f" 2>/dev/null; done
+        [ "$pass" = 1 ] && sleep 60
+    done
     ;;
 
 kill)
@@ -538,7 +1104,8 @@ d = json.load(sys.stdin); print(d.get("BackendState", ""), d.get("AuthURL", ""))
 kick)
     mac="${2:-}"
     [[ "$mac" =~ ^([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$ ]] || { echo "bad MAC address"; exit 2; }
-    iw dev "$AP_DEV" station del "$mac" && echo "Disconnected $mac"
+    live=$(ap_dev_live)
+    iw dev "${live:-$AP_DEV}" station del "$mac" && echo "Disconnected $mac"
     ;;
 
 vnc-enable)
@@ -553,29 +1120,36 @@ update)   # update start | run USER | status — update everything on the Pi
     UPD_LOG="${RPI500_UPDATE_LOG:-/var/log/rpi500-update.log}"      # readable by the app, so it can show progress
     UPD_STATE="${RPI500_UPDATE_STATE:-/run/rpi500-update.state}"    # running|done|failed  start-time  end-time  reboot(0/1)
     EDITION=rpi500
-    TM_REPO="${RPI500_TM_REPO:-https://github.com/hardwaremack-prog/rpi-task-manager/archive/HEAD.tar.gz}"
+    TM_REPO="${RPI500_TM_REPO:-https://github.com/hardwaremack-prog/Pi-Task-Manager-HotSpot/archive/HEAD.tar.gz}"
     SHELF_REPO="${RPI500_SHELF_REPO:-https://github.com/hardwaremack-prog/the-shelf/archive/HEAD.tar.gz}"
     upd_running() { read -r st _ 2>/dev/null < "$UPD_STATE" && [ "$st" = running ] && pgrep -f "rpi500-helper update run" >/dev/null; }
     case "${2:-status}" in
     start)
         if upd_running; then echo "An update is already running."; exit 0; fi
-        who="${SUDO_USER:-$(getent passwd 1000 | cut -d: -f1)}"
+        who="${SUDO_USER:-}"
+        [ -n "$who" ] && [ "$who" != root ] || who="$(loginctl list-sessions --no-legend 2>/dev/null | awk '$3!="root" && $3!="lightdm"{print $3; exit}')"
+        [ -n "$who" ] || who="$(getent passwd 1000 | cut -d: -f1)"
+        mode=all   # "update start app" = only this Task Manager; "update start reinstall" = same, even if it's current
+        case "${3:-}" in app) mode=app ;; reinstall) mode=reinstall ;; esac
         echo "running $(date +%s) 0 0" > "$UPD_STATE"; chmod 644 "$UPD_STATE"
         : > "$UPD_LOG"; chmod 644 "$UPD_LOG"
         # Runs apart from the app, so closing the app (or the web page restarting) can't interrupt it
         if command -v systemd-run >/dev/null && [ -d /run/systemd/system ]; then
             systemctl reset-failed rpi500-update.service >/dev/null 2>&1
-            if ! systemd-run --unit=rpi500-update --collect --quiet "$0" update run "$who" >/dev/null 2>&1; then
-                setsid nohup "$0" update run "$who" >/dev/null 2>&1 < /dev/null &
+            if ! systemd-run --unit=rpi500-update --collect --quiet "$0" update run "$who" "$mode" >/dev/null 2>&1; then
+                setsid nohup "$0" update run "$who" "$mode" >/dev/null 2>&1 < /dev/null &
             fi
         else
-            setsid nohup "$0" update run "$who" >/dev/null 2>&1 < /dev/null &
+            setsid nohup "$0" update run "$who" "$mode" >/dev/null 2>&1 < /dev/null &
         fi
+        [ "$mode" != all ] && { echo "Getting the newest RPi500+ Task Manager from GitHub…"; exit 0; }
         echo "Update started. It can take 5 to 30 minutes. Keep the Pi powered on."
         ;;
     run)
         exec >>"$UPD_LOG" 2>&1
         who="${3:-$(getent passwd 1000 | cut -d: -f1)}"
+        mode="${4:-all}"
+        force=""; [ "$mode" = reinstall ] && { force=1; mode=app; }
         home="$(getent passwd "$who" | cut -d: -f6)"
         start=$(read -r _ t _ 2>/dev/null < "$UPD_STATE"; echo "${t:-$(date +%s)}")
         tmp=$(mktemp -d /tmp/rpi500-update.XXXXXX)
@@ -595,15 +1169,31 @@ update)   # update start | run USER | status — update everything on the Pi
         fetch() {   # fetch URL DIR — download a GitHub project and unpack it into DIR
             mkdir -p "$2" && curl -fsSL --retry 2 --max-time 300 "$1" | tar -xz -C "$2" --strip-components=1
         }
-        echo "== Update started $(date '+%A %B %d, %Y at %I:%M %p') for user $who"
+        if [ "$mode" = app ]; then
+            echo "== Checking for a newer RPi500+ Task Manager $(date '+%A %B %d, %Y at %I:%M %p')"
+        else
+            echo "== Update started $(date '+%A %B %d, %Y at %I:%M %p') for user $who"
+        fi
         if ! timeout 15 getent hosts deb.debian.org archive.raspberrypi.com github.com >/dev/null 2>&1; then
             finish failed "No internet, so nothing was updated. Connect the Pi to a network with internet (not its own hotspot) and try again."
         fi
+        echo "-- Checking the Pi's date and time"
+        if [ -f "$CLOCK_TIMER.manual" ]; then echo "   Internet time is off (the time was set by hand), so it's left alone"
+        else clock_fix; fi
         export DEBIAN_FRONTEND=noninteractive
         APT=(apt-get -y -o DPkg::Lock::Timeout=600 -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold)
 
+        if [ "$mode" != app ]; then
         echo; echo "== 1/6 Checking for new system software"
-        "${APT[@]}" update || finish failed "Couldn't check for updates (see the messages above)."
+        "${APT[@]}" update > "$tmp/apt-update.log" 2>&1; rc=$?
+        cat "$tmp/apt-update.log"
+        if [ "$rc" != 0 ] || grep -q "Not live until\|is not signed" "$tmp/apt-update.log"; then
+            if grep -q "Not live until" "$tmp/apt-update.log"; then
+                echo "   The software lists look newer than the Pi's clock. Fixing the clock and trying again…"
+                clock_fix
+            fi
+            "${APT[@]}" update || finish failed "Couldn't check for updates (see the messages above). If they say \"Not live until\", the Pi's date is wrong: run  sudo date -s 'YYYY-MM-DD HH:MM'  and try again."
+        fi
         echo; echo "== 2/6 Installing system updates"
         n=$(apt-get -s full-upgrade 2>/dev/null | grep -c '^Inst ')
         echo "$n package(s) to update"
@@ -677,6 +1267,8 @@ update)   # update start | run USER | status — update everything on the Pi
             done
         fi
 
+        fi   # end of the "everything" steps
+
         echo; echo "== 6/6 RPi Task Manager"
         # one Pi, one edition: remove any other edition so there's no confusion
         # (names split in two so the build scripts that rename this file leave the list alone)
@@ -699,13 +1291,16 @@ update)   # update start | run USER | status — update everything on the Pi
         have="$(cat "/opt/$EDITION-taskmgr/VERSION" 2>/dev/null || echo 0)"
         if fetch "$TM_REPO" "$tmp/tm" && [ -f "$tmp/tm/$EDITION-taskmgr/install.sh" ]; then
             new="$(cat "$tmp/tm/$EDITION-taskmgr/VERSION" 2>/dev/null || echo 0)"
-            if [[ "$new" > "$have" ]]; then
-                echo "   Installing version $new (this Pi had ${have/#0/an earlier version})…"
-                if ( cd "$tmp/tm/$EDITION-taskmgr" && SKIP_AI=1 bash install.sh < /dev/null ) > "$tmp/tm-install.log" 2>&1; then
+            newer() { [ "$1" != "$2" ] && [ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -1)" = "$1" ]; }   # by number: .10 > .9
+            if newer "$new" "$have" || [ -n "$force" ]; then
+                if [ "$new" = "$have" ]; then echo "   Reinstalling version $new…"
+                else echo "   Installing version $new (this Pi had ${have/#0/an earlier version})…"; fi
+                if ( cd "$tmp/tm/$EDITION-taskmgr" && SUDO_USER="$who" SKIP_AUTOLOGIN=1 SKIP_AI=1 bash install.sh < /dev/null ) > "$tmp/tm-install.log" 2>&1; then
                     echo "   Done. Close and reopen the Task Manager (or restart the Pi) to use it."
                     touch "$tmp/reboot"
                 else
                     echo "   ! The new version didn't install: $(tail -2 "$tmp/tm-install.log" | tr '\n' ' ')"
+                    touch "$tmp/tm-failed"
                 fi
             else
                 echo "   Already the newest version ($have)."
@@ -731,6 +1326,12 @@ update)   # update start | run USER | status — update everything on the Pi
             done
             echo "-- The Shelf's Programs folder: the $made Task Manager downloads are now version ${ver:-?}$([ $removed -gt 0 ] && echo "; removed $removed older copies")."
         fi
+        if [ "$mode" = app ]; then
+            if [ -f "$tmp/tm-failed" ]; then finish failed "The new Task Manager version didn't install (see the message above)."
+            elif [ -f "$tmp/reboot" ]; then finish done "RPi500+ Task Manager updated to version $new."
+            elif [ -d "$tmp/tm" ]; then finish done "RPi500+ Task Manager is already the newest version (${have})."
+            else finish failed "Couldn't reach GitHub to check for a newer Task Manager. Try again in a minute."; fi
+        fi
         finish done "Everything is up to date. $n system package(s) updated."
         ;;
     status)
@@ -739,15 +1340,388 @@ update)   # update start | run USER | status — update everything on the Pi
         echo "$st ${t0:-0} ${t1:-0} ${rb:-0}"
         tail -n 15 "$UPD_LOG" 2>/dev/null
         ;;
-    *) echo "usage: rpi500-helper update start|status"; exit 2 ;;
+    *) echo "usage: rpi500-helper update start [app]|status"; exit 2 ;;
     esac
+    ;;
+
+nvme)   # nvme status | on | off | test — the NVMe SSD at full speed (PCIe Gen 3)
+    case "${2:-status}" in
+    status)
+        d=$(nvme_pci) || { echo "No NVMe SSD found."; exit 0; }
+        echo "NVMe SSD:     $(tr -s ' ' < "${d%/device}/model" 2>/dev/null | sed 's/ *$//')"
+        echo "Link now:     PCIe Gen $(nvme_gen current_link_speed) ($(gts_of "$d/current_link_speed") GT/s)"
+        echo "SSD's best:   PCIe Gen $(nvme_gen max_link_speed)"
+        g=$(nvme_cfg_gen)
+        echo "config.txt:   PCIe Gen $g ($([ "$g" -ge 3 ] && echo "full speed" || echo "normal speed"))"
+        [ -n "$(conf_get NVME_TRIAL)" ] && echo "Test:         $(conf_get NVME_TRIAL)$(tryboot_now && echo ", running now")"
+        for g in 2 3; do [ -n "$(conf_get "NVME_SPEED_G$g")" ] && echo "Speed test:   $(conf_get "NVME_SPEED_G$g") MB/s at PCIe Gen $g"; done
+        read -r rc rt rv <<<"$(conf_get NVME_RESULT)"
+        [ -n "${rc:-}" ] && echo "Last test:    $rc, $(date -d "@$rt" '+%b %d at %I:%M %p' 2>/dev/null)$([ "${rv:-0}" != 0 ] && echo " ($rv)")"
+        exit 0
+        ;;
+    on)   # on [now] — "now" skips the test restart and writes it straight into config.txt
+        is_pi5 || { echo "NVMe full speed needs a Pi 5, Pi 500+ or Compute Module 5."; exit 1; }
+        nvme_pci >/dev/null || { echo "No NVMe SSD found on this Pi."; exit 1; }
+        mx=$(nvme_gen max_link_speed)
+        if [ "$mx" -gt 0 ] && [ "$mx" -lt 3 ]; then
+            echo "This SSD's top speed is PCIe Gen $mx, so it already runs as fast as it can."; exit 1
+        fi
+        if [ "$(nvme_cfg_gen)" -ge 3 ]; then
+            if [ "$(nvme_gen current_link_speed)" -ge 3 ]; then echo "Full speed is already on (PCIe Gen 3)."
+            else echo "Full speed is already set in config.txt. Reboot to apply."; fi
+            exit 0
+        fi
+        if [ "${3:-}" != now ] && tryboot_ok; then
+            { echo "# Made by RPi500+ Task Manager for a one-time NVMe full-speed test. Safe to delete."
+              nvme_cfg_with 3 "$CFG"; } > "$TRYBOOT_TXT"
+            set_conf NVME_TRIAL armed
+            sed -i '/^NVME_RESULT=/d' "$CONF"
+            printf '%s\n' "[Unit]" "Description=RPi500+ Task Manager: finish the NVMe full-speed test" \
+                "After=local-fs.target" "" "[Service]" "Type=simple" \
+                "ExecStart=/usr/local/bin/rpi500-helper nvme boot-check" "" \
+                "[Install]" "WantedBy=multi-user.target" > "$NVME_UNIT"
+            systemctl daemon-reload >/dev/null 2>&1
+            if ! systemctl enable rpi500-nvme-check.service >/dev/null 2>&1; then
+                nvme_trial_end; echo "Couldn't set up the test, so nothing was changed."; exit 1
+            fi
+            echo "Restarting once at full speed to test it. It's kept only if the SSD works with no errors."
+            echo "If the Pi freezes or doesn't start, unplug it and plug it back in: it starts at normal speed with nothing changed."
+            sync
+            if ! reboot "0 tryboot" >/dev/null 2>&1; then
+                nvme_trial_end; echo "Couldn't restart into the test, so nothing was changed."; exit 1
+            fi
+        else
+            nvme_set 3
+            echo "Full speed (PCIe Gen 3) saved to $CFG (backup: $CFG.taskmgr-backup). Reboot to apply."
+        fi
+        ;;
+    off)
+        [ -n "$(conf_get NVME_TRIAL)" ] && nvme_trial_end   # also cancels a test that's waiting or running
+        if [ "$(nvme_cfg_gen)" -lt 3 ] && ! grep -qxF "$NVME_BEGIN" "$CFG"; then
+            echo "Full speed is already off (normal speed, PCIe Gen 2)."
+            [ "$(nvme_gen current_link_speed)" -ge 3 ] && echo "The SSD goes back to normal speed after a reboot."
+            exit 0
+        fi
+        nvme_set 2
+        echo "Full speed is off: the SSD goes back to normal speed (PCIe Gen 2) after a reboot. Saved to $CFG (backup: $CFG.taskmgr-backup)."
+        ;;
+    test)   # read-only speed test
+        nvme_pci >/dev/null || { echo "No NVMe SSD found on this Pi."; exit 1; }
+        g=$(nvme_gen current_link_speed)
+        mbs=$(nvme_read_speed) || { echo "Couldn't read the SSD for the speed test."; exit 1; }
+        [ "$g" -ge 1 ] && set_conf "NVME_SPEED_G$g" "$mbs"
+        echo "SSD read speed: $mbs MB/s at PCIe Gen $g. (A read-only test: nothing was written to the SSD.)"
+        ;;
+    boot-check)   # run at boot by rpi500-nvme-check.service while a full-speed test is pending
+        st=$(conf_get NVME_TRIAL)
+        [ -n "$st" ] || { nvme_trial_end; exit 0; }
+        if ! tryboot_now; then
+            # Back on the normal config.txt: the test boot froze or never started, or the Pi restarted mid-test
+            if [ "$st" = booted ]; then nvme_result unfinished; else nvme_result failed; fi
+            nvme_trial_end; exit 0
+        fi
+        set_conf NVME_TRIAL booted
+        sleep "${RPI500_NVME_SETTLE:-30}"   # let the desktop finish starting first (override is for testing only)
+        [ "$(conf_get NVME_TRIAL)" = booted ] || exit 0   # switched off in the meantime
+        g=$(nvme_gen current_link_speed)
+        if [ "$g" = 0 ]; then nvme_result lost; nvme_trial_end; exit 0; fi   # the SSD vanished at Gen 3
+        if [ "$g" -lt 3 ]; then nvme_result nogain "$g"; nvme_trial_end; exit 0; fi
+        mbs=$(nvme_read_speed)   # works the link hard at full speed...
+        errs=$(nvme_link_errors)  # ...then looks for any trouble since boot
+        [ "$(conf_get NVME_TRIAL)" = booted ] || exit 0
+        if [ "${errs:-0}" -gt 0 ]; then
+            nvme_result errors "$errs"
+        else
+            nvme_set 3 >/dev/null
+            [ -n "$mbs" ] && set_conf NVME_SPEED_G3 "$mbs"
+            nvme_result kept "${mbs:-0}"
+        fi
+        nvme_trial_end
+        ;;
+    *) echo "usage: rpi500-helper nvme status|on|off|test"; exit 2 ;;
+    esac
+    ;;
+
+sites)   # sites list | stop PORT [forever] | start ID | forget ID — the web servers running on this Pi
+    case "${2:-list}" in list|stop|start|forget) ;; *) echo "usage: rpi500-helper sites list|stop PORT [forever]|start ID|forget ID"; exit 2 ;; esac
+    SELF_UNIT=rpi500-web.service STATE_DIR="${RPI500_SITES_DIR:-/var/lib/rpi500-taskmgr}" CG_TEST="${RPI500_CG:-}" \
+        exec python3 -I - "${2:-list}" "${3:-}" "${4:-}" <<'PY'
+import html, json, os, pwd, re, signal, socket, ssl, subprocess, sys, time
+try:
+    import psutil
+except ImportError:
+    sys.exit("psutil is missing. Run:  sudo apt install python3-psutil")
+SELF, STATE, CG = os.environ["SELF_UNIT"], os.environ["STATE_DIR"] + "/sites-off.json", os.environ.get("CG_TEST")
+CACHE = "/run/" + SELF.split("-")[0] + "-sites.json" if not CG else os.environ["STATE_DIR"] + "/cache.json"
+# ports that are something else: they're never spoken to (a printer would print it)
+NOT_WEB = {21, 22, 23, 25, 53, 110, 111, 139, 143, 445, 515, 548, 587, 993, 995, 1883, 2049, 3306, 3389, 5353, 5432, 6379, 8883, 9100,
+           27017, *range(5900, 6064)}
+NAMES = {"ollama": "Ollama (the AI)", "cups": "Printing (CUPS)", "cupsd": "Printing (CUPS)", "jellyfin": "Jellyfin", "homeassistant": "Home Assistant",
+         "pihole-FTL": "Pi-hole", "nodered": "Node-RED", "grafana-server": "Grafana", "cockpit": "Cockpit"}
+KEEP = re.compile(r"^(systemd-.*|NetworkManager|dbus.*|ssh|sshd|lightdm|greetd|getty@.*|user@.*|docker|podman|containerd|polkit|bluetooth|wpa_supplicant)\.(service|socket)$")
+UNIT = re.compile(r"^[A-Za-z0-9:_.@\\-]+\.(service|socket)$")
+PROXY = ("docker-proxy", "rootlessport", "rootlesskit", "conmon", "slirp4netns", "pasta", "pasta.avx2")
+
+
+def run(*a, t=20):
+    try:
+        p = subprocess.run(a, capture_output=True, text=True, timeout=t, stdin=subprocess.DEVNULL)
+        return p.returncode, (p.stdout + p.stderr).strip()
+    except FileNotFoundError:
+        return 127, a[0] + " isn't installed"
+    except subprocess.TimeoutExpired:
+        return 124, "it took too long"
+
+
+def as_user(user, *a):
+    """A command in somebody's own session (their services and containers)."""
+    if user in ("", "root"):
+        return a
+    uid = pwd.getpwnam(user).pw_uid
+    return ("runuser", "-u", user, "--", "env", f"XDG_RUNTIME_DIR=/run/user/{uid}", f"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus", *a)
+
+
+def ctl(kind, user, *a):
+    return run(*(as_user(user, "systemctl", "--user", *a) if kind == "user" else ("systemctl", *a)), t=40)
+
+
+def load(p, d):
+    try:
+        with open(p) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return d
+
+
+def save(p, d):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".new", "w") as f:
+        json.dump(d, f)
+    os.replace(p + ".new", p)
+
+
+def ask(host, port, tls):
+    """What answers at this port: (is it a web server, its title)."""
+    data = b""
+    try:
+        s = socket.create_connection((host, port), timeout=1.2)
+        with s:
+            if tls:
+                c = ssl._create_unverified_context(); s = c.wrap_socket(s)
+            s.settimeout(1.2)
+            s.sendall(f"GET / HTTP/1.0\r\nHost: localhost:{port}\r\nUser-Agent: task-manager\r\nAccept: text/html\r\n\r\n".encode())
+            end = time.time() + 2
+            while len(data) < 60000 and time.time() < end:
+                b = s.recv(8192)
+                if not b:
+                    break
+                data += b
+                if b"</title>" in data.lower() or (data[:5] != b"HTTP/" and len(data) >= 5):
+                    break
+    except (OSError, ValueError):
+        pass
+    if data[:5] != b"HTTP/":
+        return False, ""
+    if not tls and b" 400" in data[:14] and b"https" in data.lower():
+        return False, ""
+    m = re.search(rb"<title[^>]*>(.*?)</title>", data, re.S | re.I)
+    t = html.unescape(m.group(1).decode("utf-8", "replace")) if m else ""
+    t = " ".join("".join(ch if ch.isprintable() else " " for ch in t).split())
+    return True, "" if re.match(r"(?i)^(\d{3}\b|error|not found|unauthorized|forbidden|bad request|document moved|directory listing)", t) else t[:60]
+
+
+def owner(pid):
+    """(kind, service, user) that a program belongs to. Kind: system, user, or none (it was simply started)."""
+    try:
+        with open(f"{CG}/{pid}" if CG else f"/proc/{pid}/cgroup") as f:
+            path = f.read().strip().split("\n")[-1].split("::", 1)[-1]
+    except OSError:
+        return "none", "", ""
+    parts = path.strip("/").split("/")
+    m = re.search(r"/user@(\d+)\.service/", path + "/")
+    svc = next((p for p in reversed(parts) if p.endswith(".service") and not p.startswith("user@")), "")
+    if m:
+        try:
+            user = pwd.getpwuid(int(m.group(1))).pw_name
+        except KeyError:
+            user = ""
+        return ("user", svc, user) if svc and user else ("none", "", "")
+    return ("system", svc, "") if svc and parts[0] == "system.slice" else ("none", "", "")
+
+
+def container(port, user):
+    """(docker or podman, the container's name, its user) that publishes this port."""
+    for tool, who in (("docker", ""), ("podman", ""), ("podman", user)):
+        if tool == "podman" and who == "" and user == "" and not os.path.isdir("/var/lib/containers"):
+            continue
+        rc, out = run(*as_user(who, tool, "ps", "--format", "{{.Names}}\t{{.Ports}}"), t=8)
+        for ln in out.split("\n") if rc == 0 else []:
+            name, _, ports = ln.partition("\t")
+            if re.search(rf":{port}->", ports) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name):
+                return tool, name, who
+    return "", "", ""
+
+
+def program(p):
+    """A short name for what is running: the script for python and the like."""
+    n, cl = p.name(), p.cmdline()
+    if re.match(r"(python|node|bash|sh|perl|ruby|java|php)", n) and len(cl) > 1:
+        if "-m" in cl[:-1]:
+            return f"{n} -m {cl[cl.index('-m') + 1]}"
+        a = next((x for x in cl[1:] if not x.startswith("-")), "")
+        if a:
+            return f"{n} {os.path.basename(a)}"
+    return n
+
+
+def look(want=None):
+    cache, fresh, seen = load(CACHE, {}), {}, {}
+    for c in psutil.net_connections("tcp"):
+        if c.status != psutil.CONN_LISTEN or not c.pid or c.pid == 1 or c.laddr.port in NOT_WEB or (want and c.laddr.port != want):
+            continue
+        seen.setdefault(c.laddr.port, []).append((c.laddr.ip, c.pid))
+    boot, out = {}, []
+    for port, who in sorted(seen.items()):
+        pid = min(p for _, p in who); ips = {i for i, _ in who}
+        try:
+            p = psutil.Process(pid); key = f"{port}:{pid}:{p.create_time():.0f}"
+            if key not in cache or (not cache[key][0] and time.time() - cache[key][3] > 60) or (cache[key][0] and not cache[key][2] and time.time() - cache[key][3] > 300):
+                ip = sorted(ips, key=lambda i: i not in ("127.0.0.1", "0.0.0.0", "::", "::1"))[0]
+                host = {"0.0.0.0": "127.0.0.1", "::": "127.0.0.1" if len(ips) < 2 else "127.0.0.1"}.get(ip, ip)
+                tls = False; ok, title = ask(host, port, False)
+                if not ok:
+                    ok, title = ask(host, port, True); tls = ok
+                cache[key] = [ok, tls, title, time.time()]
+            fresh[key] = ok, tls, title, _ = cache[key]
+            if not ok:
+                continue
+            kind, unit, user = owner(pid); prog = program(p); cname = ""; tool = ""; cuser = ""
+            if p.name() in PROXY:
+                tool, cname, cuser = container(port, p.username() if p.username() != "root" else "")
+                if cname:
+                    kind, unit, user = "container", "", cuser
+            mem, pids = 0, {x for _, x in who}
+            for q in {p, *p.children(recursive=True)} if kind != "container" else ():
+                try: mem += q.memory_info().rss
+                except psutil.Error: pass
+            if unit and (kind, user, unit) not in boot:
+                boot[kind, user, unit] = ctl(kind, user, "is-enabled", unit)[1].split("\n")[0]
+            base = re.sub(r"\.(service|socket)$", "", unit)
+            name = NAMES.get(base) or NAMES.get(p.name()) or title or cname or base or prog
+            out.append({"port": port, "tls": tls, "name": name, "program": cname and f"{cname} ({tool})" or prog, "pid": pid, "kind": kind, "unit": unit,
+                        "user": user or p.username(), "svc_user": user, "tool": tool, "container": cname, "mem": mem,
+                        "local": all(i.startswith("127.") or i == "::1" for i in ips), "self": unit == SELF,
+                        "locked": bool(KEEP.match(unit)) or (p.name() in PROXY and not cname),
+                        "boot": {"enabled": "yes", "enabled-runtime": "yes", "static": "yes", "disabled": "no"}.get(boot.get((kind, user, unit)), "")})
+        except (psutil.Error, OSError, KeyError):
+            continue
+    if not want:
+        try: save(CACHE, fresh)
+        except OSError: pass
+    return out
+
+
+def triggers(kind, user, unit):
+    """What would start it again by itself when somebody connects (cups.socket and the like)."""
+    out = ctl(kind, user, "show", "-p", "TriggeredBy", "--value", unit)[1].split()
+    return [u for u in out if re.fullmatch(r"[A-Za-z0-9:_.@\\-]+\.(socket|path|timer)", u)]
+
+
+def listening(port):
+    return {c.pid for c in psutil.net_connections("tcp") if c.status == psutil.CONN_LISTEN and c.laddr.port == port}
+
+
+def wait_closed(port, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if not listening(port):
+            return True
+        time.sleep(0.2)
+    return not listening(port)
+
+
+def stop(port, forever):
+    s = next(iter(look(port)), None)
+    if not s:
+        sys.exit(f"Nothing with a web page is running at port {port} any more.")
+    if s["locked"]:
+        sys.exit(f"{s['name']} is part of the system, so it can't be turned off here.")
+    off = load(STATE, {}); rec = {k: s[k] for k in ("port", "tls", "name", "program", "kind", "unit", "svc_user", "tool", "container")}
+    rec["boot_off"] = False; trig = []
+    if s["kind"] in ("system", "user"):
+        if not UNIT.match(s["unit"]):
+            sys.exit("That service has a name I can't use.")
+        trig = triggers(s["kind"], s["svc_user"], s["unit"])
+        rc, out = ctl(s["kind"], s["svc_user"], "stop", *trig, s["unit"])
+        if rc:
+            sys.exit(f"{s['name']} didn't turn off: {out[-200:]}")
+        if forever and s["boot"] == "yes":
+            rec["boot_off"] = ctl(s["kind"], s["svc_user"], "disable", *trig, s["unit"])[0] == 0
+        rec["triggers"] = trig; ident = f"{s['kind']}-{s['svc_user']}-{s['unit']}"
+    elif s["kind"] == "container":
+        rc, out = run(*as_user(s["svc_user"], s["tool"], "stop", "-t", "8", s["container"]), t=60)
+        if rc:
+            sys.exit(f"{s['name']} didn't turn off: {out[-200:]}")
+        ident = f"{s['tool']}-{s['svc_user']}-{s['container']}"
+    else:
+        ident = ""
+        for pid in listening(port) - {None, 0, 1}:
+            try: os.kill(pid, signal.SIGTERM)
+            except OSError: pass
+        if not wait_closed(port, 4):
+            for pid in listening(port) & {s["pid"]}:
+                try: os.kill(pid, signal.SIGKILL)
+                except OSError: pass
+    if ident == "" and wait_closed(port, 3):
+        time.sleep(2.5)                             # (something may be watching it and start it again)
+    if not wait_closed(port, 6 if ident else 0.1):
+        sys.exit(f"{s['name']} started itself again, so something on this Pi keeps it running.")
+    if ident:
+        off[ident] = rec; save(STATE, off)
+    msg = f"{s['name']} (port {port}) is off."
+    if rec["boot_off"]: msg += " It stays off after a restart."
+    elif s["boot"] == "yes": msg += " It comes back when the Pi restarts."
+    elif not ident: msg += " To use it again, open it the way you did before."
+    print(msg)
+
+
+def start(ident):
+    off = load(STATE, {}); r = off.get(ident)
+    if not r:
+        sys.exit("That one isn't on the list any more.")
+    if r["kind"] == "container":
+        rc, out = run(*as_user(r["svc_user"], r["tool"], "start", r["container"]), t=60)
+    else:
+        if r.get("boot_off"):
+            ctl(r["kind"], r["svc_user"], "enable", *r.get("triggers", []), r["unit"])
+        rc, out = ctl(r["kind"], r["svc_user"], "start", *r.get("triggers", []), r["unit"])
+    if rc:
+        sys.exit(f"{r['name']} didn't start: {out[-200:]}")
+    off.pop(ident); save(STATE, off)
+    print(f"{r['name']} is on again.")
+
+
+what, arg, more = sys.argv[1:4]
+if what == "list":
+    run_, off = look(), load(STATE, {})
+    on = {(s["kind"], s["svc_user"], s["unit"] or s["container"]) for s in run_}      # started again some other way
+    left = {k: r for k, r in off.items() if (r["kind"], r["svc_user"], r["unit"] or r["container"]) not in on}
+    if left != off: save(STATE, left)
+    print(json.dumps({"on": run_, "off": [dict(r, id=k) for k, r in left.items()]}))
+elif what == "stop":
+    if not re.fullmatch(r"[0-9]{1,5}", arg): sys.exit("bad port")
+    stop(int(arg), more == "forever")
+elif what == "start": start(arg)
+else:
+    off = load(STATE, {}); off.pop(arg, None); save(STATE, off); print("Taken off the list.")
+PY
     ;;
 
 reboot)   systemctl reboot ;;
 poweroff) systemctl poweroff ;;
 
 *)
-    echo "usage: rpi500-helper {dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-band 2.4|5|ap-set NAME PASS|ap-data keep|share|oc stock|2000|2147|2600|2800|3000|gpu-boost on|off|gov powersave|ondemand|performance|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|update start|status|vnc-enable|reboot|poweroff}"
+    echo "usage: rpi500-helper {clock-fix|clock-auto on|off|status|wifi-builtin off [keep]|on|status|screen-blank on|off|status|ssh-set on|off|status|gov-idle on|off|power-in shutdown|restart MIN|cancel|status|power-daily shutdown HH:MM [WAKE]|restart HH:MM|off|status|wake-in MIN|time-tz ZONE|time-set 'YYYY-MM-DD HH:MM'|time-auto on|off|status|time-ntp SERVERS|default|rtc-save|rtc-charge on|off|status|dropcaches|bt-on|bt-rescue|ap-ensure|ap-up|ap-down|ap-restart|ap-check|ap-band 2.4|5|ap-set NAME PASS|ap-adapter ADDRESS|ap-data keep|share|oc stock|1|2|3|gpu-boost 1|2|3|off|gfx-install|nvme status|on|off|test|gov powersave|ondemand|performance|gov-keep on|off|status|kill PID TERM|KILL|kick MAC|led on|off|start|stop|test|status|ai on|off|install|status|vpn install|up|key KEY|down|logout|web on|off|status|sites list|stop PORT [forever]|start ID|update start [app]|status|vnc-enable|reboot|poweroff}"
     exit 2
     ;;
 esac

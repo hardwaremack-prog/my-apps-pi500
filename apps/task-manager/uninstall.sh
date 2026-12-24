@@ -1,7 +1,7 @@
 #!/bin/bash
 # Removes RPi500+ Task Manager.   Run:  sudo bash uninstall.sh
-# Leaves VNC, desktop auto-login and any overclock alone (change those in raspi-config
-# or with the Stock button in the app before uninstalling).
+# Leaves VNC, desktop auto-login, any overclock and NVMe full speed alone (change those in raspi-config
+# or with the Stock button / NVMe switch in the app before uninstalling).
 [ "$(id -u)" -eq 0 ] || { echo "Please run with sudo:  sudo bash uninstall.sh"; exit 1; }
 USER_NAME="${SUDO_USER:-$(getent passwd 1000 | cut -d: -f1)}"
 USER_HOME="$(getent passwd "$USER_NAME" | cut -d: -f6)"
@@ -11,6 +11,16 @@ systemctl disable --now rpi500-web.service 2>/dev/null
 rm -f /etc/systemd/system/rpi500-web.service /usr/local/bin/rpi500-web
 rm -f "$USER_HOME/.config/rpi500-taskmgr/web-password.json"
 rm -f /etc/NetworkManager/dispatcher.d/90-rpi500-led /etc/rpi500-taskmgr.conf
+systemctl disable --now rpi500-clock.timer rpi500-power.timer 2>/dev/null
+rm -f /etc/systemd/system/rpi500-power.timer /etc/systemd/system/rpi500-power.service
+rm -f /etc/systemd/system/rpi500-clock.timer /etc/systemd/system/rpi500-clock.service /etc/systemd/system/rpi500-clock.timer.manual
+systemctl disable --now rpi500-cpumode.service 2>/dev/null
+rm -f /etc/systemd/system/rpi500-cpumode.service
+systemctl disable --now rpi500-nvme-check.service 2>/dev/null   # only there while an NVMe full-speed test is pending
+rm -f /etc/systemd/system/rpi500-nvme-check.service
+for f in /boot/firmware/tryboot.txt /boot/tryboot.txt; do
+    grep -qsxF "# >>> rpi500-taskmgr nvme full speed >>>" "$f" && rm -f "$f"   # ours, from a test that never ran
+done
 systemctl disable --now rpi500-fallback-ap.service 2>/dev/null
 rm -f /etc/systemd/system/rpi500-fallback-ap.service
 systemctl daemon-reload

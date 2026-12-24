@@ -169,6 +169,9 @@ RPI500+ TASK MANAGER (Windows-style Task Manager)
   lights, Bluetooth rescue, a travel hotspot (RPI500-OPEN, password
   fifty-seven57) with a QR code to join, Tailscale, a web page for
   phones, an offline AI chat and one "Update everything" button.
+  New in December 2026: Time (F7), Apps (F8, one-click installs and eight
+  games), Pi settings (F9) and Power & lock (F10) tabs, and a list of
+  the Pi's web servers.
   Set Up My Apps.sh asks before installing it, because it changes the
   whole Pi: it turns on VNC, makes the Pi boot to the desktop, and
   sets up the hotspot (it only starts when there's no network).
